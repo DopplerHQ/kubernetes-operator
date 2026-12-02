@@ -437,7 +437,7 @@ memory in exchange for more API calls.
 
 ## Reconciling Many DopplerSecrets
 
-The operator resyncs each `DopplerSecret` every `resyncSeconds` (60 by default), and each resync makes one request to the Doppler API. By default it reconciles one `DopplerSecret` at a time.
+The operator resyncs each `DopplerSecret` every `resyncSeconds` (60 by default). Most resyncs make one request to the Doppler API, a check for changes that carries no credentials, and the operator downloads the secrets with an authenticated request when that check reports a change. If the Doppler server does not support the check, each resync makes one authenticated request instead, and the operator looks for support again about once an hour. By default it reconciles one `DopplerSecret` at a time.
 
 If you have hundreds of `DopplerSecret` resources and resyncs fall behind, start the operator with `--max-concurrent-reconciles` to reconcile several at once. [Setting Operator Flags](#setting-operator-flags) explains how.
 
