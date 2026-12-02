@@ -80,6 +80,13 @@ func newStubDopplerAPI() *stubDopplerAPI {
 
 func (s *stubDopplerAPI) Close() { s.server.Close() }
 
+// mustIdentityHash returns the identity hash stored in poll state for a UID.
+func mustIdentityHash(rec *DopplerSecretReconciler, uid types.UID) string {
+	st, ok := rec.PollStates.get(uid)
+	Expect(ok).To(BeTrue(), "poll state should exist")
+	return st.identityHash
+}
+
 var _ = Describe("Poll-first reconcile", func() {
 	const (
 		ns             = "default"
@@ -199,6 +206,79 @@ var _ = Describe("Poll-first reconcile", func() {
 		versionAfter := managed.Annotations[kubeSecretVersionAnnotation]
 		Expect(versionAfter).ToNot(BeEmpty(), "v4 write must set a non-empty version annotation")
 		Expect(versionAfter).ToNot(Equal(versionBefore), "version annotation must change when payload changes")
+	})
+
+	// --- Drift healing: the v3 flow reloads when the managed secret's labels or custom
+	// annotations stop matching the spec. A poll "current" must not skip that heal, and the
+	// heal must go through v4 so identical data keeps its version annotation and no
+	// deployment reloads. ---
+
+	// adoptWithManagedSecretMetadata gives the spec custom labels and annotations, runs the
+	// v4 adoption reconcile, and returns the managed secret it wrote.
+	adoptWithManagedSecretMetadata := func() *corev1.Secret {
+		dsecret.Spec.ManagedSecretRef.Labels = map[string]string{"team": "payments"}
+		dsecret.Spec.ManagedSecretRef.Annotations = map[string]string{"example.com/owner": "payments"}
+		Expect(k8sClient.Update(ctx, &dsecret)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dopplerSecName, Namespace: ns}, &dsecret)).To(Succeed())
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(1)), "adoption should perform exactly one v4 download")
+		_, pollEligible := rec.PollStates.shouldPoll(dsecret.UID, mustIdentityHash(rec, dsecret.UID), dsecret.Generation)
+		Expect(pollEligible).To(BeTrue(), "adoption must leave the resource eligible to poll")
+
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Labels).To(HaveKeyWithValue("team", "payments"))
+		Expect(managed.Annotations).To(HaveKeyWithValue("example.com/owner", "payments"))
+		Expect(managed.Annotations[kubeSecretVersionAnnotation]).ToNot(BeEmpty())
+		return managed
+	}
+
+	// reconcileDriftedSecret reconciles once with the poll endpoint answering "current" and
+	// returns the managed secret afterwards. It asserts the reconcile skipped the poll and
+	// downloaded through v4 instead.
+	reconcileDriftedSecret := func() *corev1.Secret {
+		stub.pollStatus = "current"
+		pollsBefore := atomic.LoadInt32(&stub.pollRequests)
+		downloadsBefore := atomic.LoadInt32(&stub.v4Downloads)
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(pollsBefore), "a drifted managed secret must not be polled")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(downloadsBefore+1), "a drifted managed secret must be healed by one v4 download")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(0)), "the heal must not go through v3")
+
+		healed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, healed)).To(Succeed())
+		return healed
+	}
+
+	It("heals managed secret labels edited out of band without polling or changing the version", func() {
+		managed := adoptWithManagedSecretMetadata()
+		versionBefore := managed.Annotations[kubeSecretVersionAnnotation]
+
+		managed.Labels = map[string]string{"team": "someone-else"}
+		Expect(k8sClient.Update(ctx, managed)).To(Succeed())
+
+		healed := reconcileDriftedSecret()
+
+		Expect(healed.Labels).To(Equal(GetKubeSecretLabels(dsecret.Spec.ManagedSecretRef.Labels)), "labels must be restored to the spec")
+		Expect(healed.Annotations[kubeSecretVersionAnnotation]).To(Equal(versionBefore), "identical data must keep its version annotation")
+		Expect(healed.Data).To(Equal(managed.Data))
+	})
+
+	It("heals a managed secret custom annotation edited out of band without polling or changing the version", func() {
+		managed := adoptWithManagedSecretMetadata()
+		versionBefore := managed.Annotations[kubeSecretVersionAnnotation]
+
+		managed.Annotations["example.com/owner"] = "someone-else"
+		Expect(k8sClient.Update(ctx, managed)).To(Succeed())
+
+		healed := reconcileDriftedSecret()
+
+		Expect(healed.Annotations).To(HaveKeyWithValue("example.com/owner", "payments"), "custom annotations must be restored to the spec")
+		Expect(healed.Annotations[kubeSecretVersionAnnotation]).To(Equal(versionBefore), "identical data must keep its version annotation")
+		Expect(healed.Data).To(Equal(managed.Data))
 	})
 
 	// --- Finding 2 (Pass 2): after v4 adoption the version annotation is a local random

@@ -415,7 +415,7 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	identityHash := computeIdentityHash(dopplerSecret, currentProcessorsVersion, tokenSecretResourceVersion)
 	generation := dopplerSecret.GetGeneration()
 
-	if handled, pollErr := r.reconcilePollFirst(ctx, log, *apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation); handled {
+	if handled, pollErr := r.reconcilePollFirst(ctx, log, *apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation); handled {
 		return pollErr
 	}
 
@@ -539,11 +539,20 @@ func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[s
 // or by writing the managed secret from a v4 download); handled=false means the caller must
 // fall through to the existing v3 flow. Any v4 failure results in handled=false so reconcile
 // never breaks while v3 still works.
-func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, uid types.UID, identityHash string, generation int64) (bool, error) {
+func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, uid types.UID, identityHash string, generation int64) (bool, error) {
 	// If the managed secret is missing we can't skip a write on "current", so the poll
 	// path is only eligible when the managed secret already exists.
 	if existingKubeSecret != nil {
 		if etag, ok := r.PollStates.shouldPoll(uid, identityHash, generation); ok {
+			if len(changes) > 0 {
+				// The managed secret no longer matches the spec (changes is computed by
+				// UpdateSecret), so a poll "current" must not serve it as it is. Heal it with a
+				// v4 download rather than the v3 flow: computeV4VersionAnnotation keeps the
+				// version annotation when the data is identical, so the metadata is rewritten
+				// without reloading deployments.
+				log.Info("[/] Managed secret has drifted from the spec, downloading via v4 instead of polling", "changes", changes)
+				return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
+			}
 			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation, etag)
 		}
 	}
