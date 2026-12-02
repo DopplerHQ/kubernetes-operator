@@ -12,7 +12,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	secretsv1alpha1 "github.com/DopplerHQ/kubernetes-operator/api/v1alpha1"
 )
@@ -301,5 +303,22 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(ok).To(BeTrue(), "a state entry should exist after a 501")
 		Expect(st.stickyUntil.IsZero()).To(BeFalse(), "a 501 must flip the resource to sticky v3-only mode")
 		Expect(rec.PollStates.shouldAttemptAdoption(dsecret.UID, st.identityHash, dsecret.Generation)).To(BeFalse(), "501 must exclude the resource from v4 while sticky")
+	})
+})
+
+// With --max-concurrent-reconciles above 1, reconciles run on several goroutines, so the poll
+// state has to exist before the first one starts.
+var _ = Describe("Poll state setup", func() {
+	It("creates the poll state in SetupWithManager", func() {
+		mgr, err := ctrl.NewManager(testEnv.Config, ctrl.Options{
+			Scheme:  k8sClient.Scheme(),
+			Metrics: metricsserver.Options{BindAddress: "0"},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		rec := &DopplerSecretReconciler{Client: mgr.GetClient(), Log: ctrllog.Log, Scheme: mgr.GetScheme()}
+		Expect(rec.PollStates).To(BeNil())
+		Expect(rec.SetupWithManager(mgr, 2)).To(Succeed())
+		Expect(rec.PollStates).NotTo(BeNil())
 	})
 })

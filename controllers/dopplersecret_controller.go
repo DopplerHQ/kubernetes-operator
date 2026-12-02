@@ -58,7 +58,8 @@ type DopplerSecretReconciler struct {
 	deploymentCacheState deploymentCacheState
 
 	// PollStates holds in-memory poll-first reconcile state keyed by DopplerSecret UID.
-	// Lazily initialized on first use so callers need not set it.
+	// SetupWithManager creates it. UpdateSecret creates it lazily for callers that skip
+	// SetupWithManager, which is only safe from a single goroutine.
 	PollStates *pollStates
 }
 
@@ -172,6 +173,11 @@ func (r *DopplerSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *DopplerSecretReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconciles int) error {
+	// Reconciles run concurrently when maxConcurrentReconciles is above 1. Creating the poll
+	// state here keeps UpdateSecret's lazy init from racing between them.
+	if r.PollStates == nil {
+		r.PollStates = newPollStates()
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}).
 		For(&secretsv1alpha1.DopplerSecret{}).
