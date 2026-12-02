@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -102,5 +103,54 @@ func TestReconcileWritesStatusOnceWhenSyncFails(t *testing.T) {
 	if !meta.IsStatusConditionFalse(conditions, "secrets.doppler.com/SecretSyncReady") ||
 		!meta.IsStatusConditionFalse(conditions, "secrets.doppler.com/DeploymentReloadReady") {
 		t.Errorf("expected both conditions False, got %+v", conditions)
+	}
+}
+
+// The poll path runs inside UpdateSecret, so a reconcile that polls must still write status once.
+func TestReconcileWritesStatusOnceOnThePollPath(t *testing.T) {
+	for _, pollStatus := range []string{"current", "changed"} {
+		t.Run(pollStatus, func(t *testing.T) {
+			r, api, writes := statusReconciler(t, true)
+			stub := newStubDopplerAPI()
+			t.Cleanup(stub.Close)
+
+			key := client.ObjectKey{Namespace: "app", Name: "ds"}
+			dopplerSecret := &secretsv1alpha1.DopplerSecret{}
+			if err := api.Get(context.Background(), key, dopplerSecret); err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			dopplerSecret.Spec.Host = stub.server.URL
+			if err := api.Update(context.Background(), dopplerSecret); err != nil {
+				t.Fatalf("update: %v", err)
+			}
+
+			// The first reconcile downloads through v4 and stores a poll etag.
+			reconcileAndGetConditions(t, r, api)
+			*writes = 0
+			stub.pollStatus = pollStatus
+
+			conditions := reconcileAndGetConditions(t, r, api)
+
+			if polls := atomic.LoadInt32(&stub.pollRequests); polls != 1 {
+				t.Fatalf("expected the second reconcile to poll once, got %d polls", polls)
+			}
+			wantDownloads := int32(1)
+			if pollStatus == "changed" {
+				wantDownloads = 2
+			}
+			if downloads := atomic.LoadInt32(&stub.v4Downloads); downloads != wantDownloads {
+				t.Errorf("expected %d v4 downloads, got %d", wantDownloads, downloads)
+			}
+			if v3Downloads := atomic.LoadInt32(&stub.v3Downloads); v3Downloads != 0 {
+				t.Errorf("expected no v3 downloads, got %d", v3Downloads)
+			}
+			if *writes != 1 {
+				t.Errorf("expected 1 status write, got %d", *writes)
+			}
+			if !meta.IsStatusConditionTrue(conditions, "secrets.doppler.com/SecretSyncReady") ||
+				!meta.IsStatusConditionTrue(conditions, "secrets.doppler.com/DeploymentReloadReady") {
+				t.Errorf("expected both conditions True, got %+v", conditions)
+			}
+		})
 	}
 }
