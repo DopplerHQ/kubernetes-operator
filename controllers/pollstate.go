@@ -55,6 +55,8 @@ func newPollStates() *pollStates {
 
 // defaultStickyJitter returns a random jitter in [-stickyJitter, +stickyJitter].
 func defaultStickyJitter() time.Duration {
+	// #nosec G404 -- the jitter only spreads v4 re-probes across resources, so it does not
+	// need to be unpredictable.
 	return time.Duration(rand.Int63n(int64(2*stickyJitter+1))) - stickyJitter
 }
 
