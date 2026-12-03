@@ -114,7 +114,7 @@ func pollKey(dsecret secretsv1alpha1.DopplerSecret) types.NamespacedName {
 func storedIdentity(rec *DopplerSecretReconciler, dsecret secretsv1alpha1.DopplerSecret) pollIdentity {
 	st, ok := rec.PollStates.get(pollKey(dsecret))
 	Expect(ok).To(BeTrue(), "poll state should exist")
-	return pollIdentity{key: pollKey(dsecret), uid: dsecret.UID, identityHash: st.identityHash, generation: dsecret.Generation}
+	return pollIdentity{key: pollKey(dsecret), uid: dsecret.UID, generation: dsecret.Generation, tokenSecretRV: st.tokenSecretRV}
 }
 
 var _ = Describe("Poll-first reconcile", func() {
@@ -251,6 +251,50 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, recreated)).To(Succeed(), "a missing managed secret must be recreated even when the poll reports current")
 		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
+	})
+
+	// --- Poll state is only valid for the spec and the token it was recorded with. The API
+	// server moves metadata.generation on every spec change, and the token secret's
+	// resourceVersion on every change to the token. ---
+
+	It("downloads instead of polling after the spec changes", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		generationBefore := dsecret.Generation
+
+		dsecret.Spec.Config = "another-config"
+		Expect(k8sClient.Update(ctx, &dsecret)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dopplerSecName, Namespace: ns}, &dsecret)).To(Succeed())
+		Expect(dsecret.Generation).To(BeNumerically(">", generationBefore), "a spec change must move the generation")
+
+		stub.pollStatus = "current"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(BeZero(), "a changed spec must not be polled with the old etag")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
+	})
+
+	It("does not move the generation when only the status changes", func() {
+		generationBefore := dsecret.Generation
+		rec.SetSecretsSyncReadyCondition(&dsecret, nil)
+		Expect(k8sClient.Status().Update(ctx, &dsecret)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dopplerSecName, Namespace: ns}, &dsecret)).To(Succeed())
+		Expect(dsecret.Status.Conditions).ToNot(BeEmpty())
+		Expect(dsecret.Generation).To(Equal(generationBefore))
+	})
+
+	It("downloads instead of polling after the token secret changes", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		tokenSecret := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: tokenName, Namespace: ns}, tokenSecret)).To(Succeed())
+		tokenSecret.Data["serviceToken"] = []byte("dp.st.rotated")
+		Expect(k8sClient.Update(ctx, tokenSecret)).To(Succeed())
+
+		stub.pollStatus = "current"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(BeZero(), "a rotated token must not be polled with the old etag")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
 	})
 
 	// --- The operator sets no finalizer, so a deleted DopplerSecret is seen as NotFound, with

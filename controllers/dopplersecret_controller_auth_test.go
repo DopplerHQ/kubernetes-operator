@@ -13,10 +13,10 @@ import (
 	secretsv1alpha1 "github.com/DopplerHQ/kubernetes-operator/api/v1alpha1"
 )
 
-// --- Finding 1 (Pass 2): the token used to build APIContext and the ResourceVersion folded
-// into the identity hash must come from the SAME Secret read, not two independent GETs. A
+// --- Finding 1 (Pass 2): the token used to build APIContext and the ResourceVersion kept in
+// the poll identity must come from the SAME Secret read, not two independent GETs. A
 // rotation landing between two separate reads could otherwise bind a poll etag fetched under
-// the OLD credential to the NEW identity hash (or vice versa), preserving a stale etag across
+// the OLD credential to the NEW identity (or vice versa), preserving a stale etag across
 // rotation. ---
 
 // countingGetClient wraps a client.Client and counts calls to Get, so tests can assert exactly
@@ -65,7 +65,7 @@ func TestServiceTokenAuthProviderGetAPIContextIsSingleRead(t *testing.T) {
 // TestServiceTokenAuthProviderRotationPairsTokenAndRVAtomically proves the fix directly: the
 // token and ResourceVersion returned together always describe the SAME underlying Secret
 // object, even across a rotation between two reconciles. Before the fix, a caller performed a
-// second, independent GET to fetch the ResourceVersion used for the identity hash; a rotation
+// second, independent GET to fetch the ResourceVersion used for the poll identity; a rotation
 // landing between the auth read and that second read could pair a token fetched under the OLD
 // credential with the NEW ResourceVersion. Here, each provider serves both from the one Secret
 // getAuthProvider read, so the pairing is always self-consistent.

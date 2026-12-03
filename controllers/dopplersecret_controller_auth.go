@@ -34,7 +34,7 @@ func InitializeOIDCCache(log logr.Logger, cacheSize int) {
 //
 // GetAPIContext also returns the ResourceVersion of the token Secret (if any) used to
 // build the returned APIContext, in the SAME call that produced the token. This lets callers
-// fold the ResourceVersion into an identity hash without a separate, independently-timed GET
+// make the ResourceVersion part of the poll identity without a separate, independently-timed GET
 // of the same Secret: a credential rotation landing between two separate reads could otherwise
 // pair a token fetched under the OLD credential with a ResourceVersion fetched under the NEW
 // one (or vice versa), silently binding a stale poll etag to the wrong identity. Providers with

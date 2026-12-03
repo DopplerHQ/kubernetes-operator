@@ -398,21 +398,20 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	if r.PollStates == nil {
 		r.PollStates = newPollStates()
 	}
-	// Fold the referenced token Secret's ResourceVersion into the identity hash so that an
-	// in-place credential rotation (same Secret name/namespace, new value) invalidates the
-	// stored poll etag instead of silently trusting an old etag against a new credential.
-	// tokenSecretResourceVersion comes from authProvider.GetAPIContext above — the SAME read
-	// that produced apiContext's token — rather than a second, independently-timed GET of the
-	// token Secret. A rotation landing between two separate reads could otherwise pair a token
-	// fetched under the OLD credential with an RV fetched under the NEW one (or vice versa),
-	// silently binding a stale poll etag to the wrong identity. Pure spec-identity OIDC has no
-	// token Secret; the identity string in the hash already covers that case, so an empty
-	// ResourceVersion is fine there.
+	// Poll state is only valid for the spec and the token it was recorded with. The spec is
+	// covered by the generation. The token Secret's ResourceVersion covers an in-place
+	// credential rotation (same Secret name/namespace, new value), which must not leave an
+	// old poll etag trusted against a new credential. tokenSecretResourceVersion comes from
+	// authProvider.GetAPIContext above — the SAME read that produced apiContext's token —
+	// rather than a second, independently-timed GET of the token Secret. A rotation landing
+	// between two separate reads could otherwise pair a token fetched under the OLD credential
+	// with an RV fetched under the NEW one (or vice versa). OIDC with the identity in the spec
+	// has no token Secret, and its ResourceVersion is empty.
 	pollID := pollIdentity{
-		key:          types.NamespacedName{Namespace: dopplerSecret.Namespace, Name: dopplerSecret.Name},
-		uid:          dopplerSecret.GetUID(),
-		identityHash: computeIdentityHash(dopplerSecret, currentProcessorsVersion, tokenSecretResourceVersion),
-		generation:   dopplerSecret.GetGeneration(),
+		key:           types.NamespacedName{Namespace: dopplerSecret.Namespace, Name: dopplerSecret.Name},
+		uid:           dopplerSecret.GetUID(),
+		generation:    dopplerSecret.GetGeneration(),
+		tokenSecretRV: tokenSecretResourceVersion,
 	}
 
 	if handled, pollErr := r.reconcilePollFirst(ctx, log, *apiContext, dopplerSecret, existingKubeSecret, changes, pollID); handled {
@@ -468,32 +467,6 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 // empty map GetKubeSecretData builds and the absent one the API server returns.
 func secretDataEqual(a map[string][]byte, b map[string][]byte) bool {
 	return maps.EqualFunc(a, b, bytes.Equal)
-}
-
-// computeIdentityHash builds the identity hash gating the poll path. Reuses the same
-// processor-version input as the v3 client-side change detection above, plus the spec
-// fields that change which config/secrets a poll etag corresponds to, plus the referenced
-// token Secret's ResourceVersion so that an in-place credential rotation (same Secret
-// name/namespace, new value) invalidates a stored poll etag. tokenSecretResourceVersion is
-// empty for pure spec-identity OIDC (no token Secret) — that path is already covered by the
-// identity string in the hash. If any of these differ from the stored state, the poll path
-// is bypassed and a fresh v3 fetch runs. Resource generation is intentionally NOT part of
-// this hash: shouldPoll / shouldAttemptAdoption already compare st.generation separately,
-// so folding it in here would be redundant.
-func computeIdentityHash(dopplerSecret secretsv1alpha1.DopplerSecret, processorsVersion string, tokenSecretResourceVersion string) string {
-	// Auth reference: either the OIDC identity or the token secret ref, plus the token
-	// Secret's ResourceVersion to catch in-place credential rotation.
-	authRef := fmt.Sprintf("%s|%s/%s@%s", dopplerSecret.Spec.Identity, dopplerSecret.Spec.TokenSecretRef.Namespace, dopplerSecret.Spec.TokenSecretRef.Name, tokenSecretResourceVersion)
-	input := fmt.Sprintf(
-		"%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-		authRef,
-		dopplerSecret.Spec.Project,
-		dopplerSecret.Spec.Config,
-		processorsVersion,
-		dopplerSecret.Spec.Format,
-		dopplerSecret.Spec.NameTransformer,
-	)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 }
 
 // computeV4VersionAnnotation determines the secrets.doppler.com/version annotation value for

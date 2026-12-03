@@ -24,20 +24,32 @@ const (
 // It is never persisted (per spec): a controller restart naturally falls back to the v3
 // adoption path on the next reconcile.
 type pollState struct {
-	uid          types.UID // UID of the DopplerSecret the state was recorded for
-	etag         string
-	identityHash string // hash of: auth ref, project, config, processors hash, format, nameTransformer
-	generation   int64
-	failures     int       // consecutive poll/download failures
-	stickyUntil  time.Time // v3-only mode until this instant; zero value = not sticky
+	uid           types.UID // UID of the DopplerSecret the state was recorded for
+	generation    int64     // its metadata.generation at the time
+	tokenSecretRV string    // resourceVersion of the token Secret the request was made with
+	etag          string
+	failures      int       // consecutive poll/download failures
+	stickyUntil   time.Time // v3-only mode until this instant; zero value = not sticky
+}
+
+// matches reports whether the state was recorded for the spec and token id carries.
+func (st *pollState) matches(id pollIdentity) bool {
+	return st.generation == id.generation && st.tokenSecretRV == id.tokenSecretRV
 }
 
 // pollIdentity names a DopplerSecret and the inputs its poll state is only valid for.
+//
+// The DopplerSecret CRD has the status subresource, so the API server moves
+// metadata.generation on every spec change and on nothing else. Everything in the spec that
+// shapes the request or the managed secret is therefore covered by the generation. The one
+// input outside the spec is the token Secret, whose resourceVersion moves on an in-place
+// credential rotation. It is empty for OIDC with the identity in the spec, which has no token
+// Secret.
 type pollIdentity struct {
-	key          types.NamespacedName // the DopplerSecret's namespace and name
-	uid          types.UID
-	identityHash string
-	generation   int64
+	key           types.NamespacedName // the DopplerSecret's namespace and name
+	uid           types.UID
+	generation    int64
+	tokenSecretRV string
 }
 
 // pollStates is a concurrency-safe map of DopplerSecret namespace/name -> pollState. The
@@ -102,7 +114,7 @@ func (ps *pollStates) shouldPoll(id pollIdentity) (etag string, ok bool) {
 	if !exists {
 		return "", false
 	}
-	if st.identityHash != id.identityHash || st.generation != id.generation {
+	if !st.matches(id) {
 		return "", false
 	}
 	if st.etag == "" {
@@ -130,8 +142,8 @@ func (ps *pollStates) shouldAttemptAdoption(id pollIdentity) bool {
 	if !exists {
 		return true
 	}
-	if st.identityHash != id.identityHash || st.generation != id.generation {
-		// Identity/generation changed: the stored state is stale; adopt afresh.
+	if !st.matches(id) {
+		// The spec or the token changed: the stored state is stale; adopt afresh.
 		return true
 	}
 	// Only resources that have never produced a usable etag take the adoption path;
@@ -152,11 +164,11 @@ func (ps *pollStates) recordSuccess(id pollIdentity, etag string) {
 	ps.Lock()
 	defer ps.Unlock()
 	ps.m[id.key] = &pollState{
-		uid:          id.uid,
-		etag:         etag,
-		identityHash: id.identityHash,
-		generation:   id.generation,
-		failures:     0,
+		uid:           id.uid,
+		generation:    id.generation,
+		tokenSecretRV: id.tokenSecretRV,
+		etag:          etag,
+		failures:      0,
 	}
 }
 
@@ -182,11 +194,11 @@ func (ps *pollStates) recordPollCurrent(id pollIdentity) {
 // stale. Callers must hold the lock. Returns the (possibly newly reset) state.
 func (ps *pollStates) resetForIdentity(id pollIdentity) *pollState {
 	st, ok := ps.current(id)
-	if !ok || st.identityHash != id.identityHash || st.generation != id.generation {
+	if !ok || !st.matches(id) {
 		st = &pollState{
-			uid:          id.uid,
-			identityHash: id.identityHash,
-			generation:   id.generation,
+			uid:           id.uid,
+			generation:    id.generation,
+			tokenSecretRV: id.tokenSecretRV,
 		}
 		ps.m[id.key] = st
 	}
