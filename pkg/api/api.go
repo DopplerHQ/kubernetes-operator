@@ -183,6 +183,12 @@ func GetSecrets(context APIContext, lastETag string, project string, config stri
 	return result, nil
 }
 
+// v4Host returns the host the v4 URLs are built on. spec.host is free text, and a trailing
+// slash would give //v4/..., which misses the poll route, so the resource would never poll.
+func v4Host(context APIContext) string {
+	return strings.TrimRight(context.Host, "/")
+}
+
 // PollResult is the outcome of a v4 secrets change poll.
 type PollResult int
 
@@ -205,7 +211,7 @@ const pollTimeout = 2 * time.Second
 // connection error is reported as PollUnavailable so callers can safely fall back
 // to their existing polling/refresh strategy.
 func PollSecretsChange(context APIContext, etag string) (PollResult, error) {
-	url := fmt.Sprintf("%s/v4/secrets/poll", context.Host)
+	url := fmt.Sprintf("%s/v4/secrets/poll", v4Host(context))
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -274,6 +280,7 @@ type GetSecretsV4Result struct {
 func GetSecretsV4(context APIContext, project string, config string, nameTransformer string, format string, secrets []string) (*GetSecretsV4Result, *APIError) {
 	params := secretsDownloadParams(project, config, nameTransformer, format, secrets)
 
+	context.Host = v4Host(context)
 	response, err := GetRequest(context, "/v4/configs/config/secrets/download", nil, params)
 	if err != nil {
 		switch err.StatusCode {

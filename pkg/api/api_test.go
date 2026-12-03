@@ -326,6 +326,30 @@ func TestGetSecretsV4OtherErrorStatusReturnsError(t *testing.T) {
 	}
 }
 
+// spec.host is free text. A trailing slash must not turn the v4 paths into //v4/..., which
+// misses the poll route and leaves the DopplerSecret never polling.
+func TestV4RequestsTolerateATrailingSlashOnTheHost(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("X-Poll-ETag", testEtag)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	if _, err := PollSecretsChange(testAPIContext(server.URL+"/"), testEtag); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if _, err := GetSecretsV4(testAPIContext(server.URL+"/"), "proj", "cfg", "", "", nil); err != nil {
+		t.Fatalf("download: %v", err)
+	}
+
+	want := []string{"/v4/secrets/poll", "/v4/configs/config/secrets/download"}
+	if len(paths) != len(want) || paths[0] != want[0] || paths[1] != want[1] {
+		t.Fatalf("expected request paths %v, got %v", want, paths)
+	}
+}
+
 // spec.host is free text. A host that does not parse as a URL must come back as an error.
 func TestGetSecretsReturnsAnErrorForAnUnparsableHost(t *testing.T) {
 	result, err := GetSecrets(testAPIContext("https://api.doppler.com\n"), "", "proj", "cfg", "", "", nil)
