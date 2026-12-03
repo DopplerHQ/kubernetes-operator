@@ -281,6 +281,55 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(managed.ResourceVersion).To(Equal(adopted.ResourceVersion), "an unchanged managed secret must not be rewritten")
 	})
 
+	// --- A hand edit to a secret v3 wrote. The version annotation is then the server's own
+	// ETag, so sending it as If-None-Match gets a 304 and the edit stays. Once the operator
+	// has the secret on record and finds it changed, it must send no If-None-Match. ---
+
+	// tamperWithManagedSecret edits the managed secret's data and leaves its annotations alone.
+	tamperWithManagedSecret := func() {
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Annotations[kubeSecretVersionAnnotation]).To(Equal(stub.v3ETag), "the secret must carry the v3 ETag for this test to mean anything")
+		managed.Data["HELLO"] = []byte("tampered")
+		Expect(k8sClient.Update(ctx, managed)).To(Succeed())
+	}
+
+	expectManagedSecretRepaired := func() {
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("world")), "a hand-edited managed secret must be repaired")
+	}
+
+	It("repairs a hand-edited managed secret when the first sync went through v3", func() {
+		// A server without v4 answers 404, so v3 writes the secret.
+		stub.v4DownloadStatus = http.StatusNotFound
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		tamperWithManagedSecret()
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		expectManagedSecretRepaired()
+	})
+
+	It("repairs a hand-edited managed secret after a restart and a v3 not-modified", func() {
+		stub.v4DownloadStatus = http.StatusNotFound
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		// A restarted operator has nothing on record. Its first v3 request sends the version
+		// annotation, as main does, so the restart costs no full download. The 304 puts the
+		// secret on record.
+		restarted := &DopplerSecretReconciler{Client: k8sClient, Log: ctrllog.Log, Scheme: k8sClient.Scheme(), PollStates: newPollStates()}
+		fullDownloadsBefore := atomic.LoadInt32(&stub.v3Downloads)
+		Expect(restarted.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(fullDownloadsBefore), "a restart must not turn into a full v3 download")
+		Expect(atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(1)))
+
+		tamperWithManagedSecret()
+		Expect(restarted.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		expectManagedSecretRepaired()
+	})
+
 	// A poll etag is only trusted for a secret that a v4 download wrote or verified.
 	It("downloads through v4 instead of polling in the cycle after a v3 write", func() {
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())

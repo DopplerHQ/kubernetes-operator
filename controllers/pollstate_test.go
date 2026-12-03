@@ -636,6 +636,39 @@ func TestPollStateRecordV3DownloadDropsTheEtagForAnotherRevision(t *testing.T) {
 	}
 }
 
+// A managed Secret counts as changed only against a record of it. With nothing on record, as
+// after a restart, there is no telling, and the caller keeps trusting the version annotation.
+func TestPollStateManagedSecretChangedNeedsARecord(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+
+	if ps.managedSecretChanged(id, testManagedSecret()) {
+		t.Fatalf("expected no change reported with no state at all")
+	}
+	ps.recordFailure(id)
+	if ps.managedSecretChanged(id, testManagedSecret()) {
+		t.Fatalf("expected no change reported while no managed Secret is on record")
+	}
+
+	ps.recordV3Download(id, "v3-etag-1", testManagedSecret())
+
+	if ps.managedSecretChanged(id, testManagedSecret()) {
+		t.Fatalf("expected the Secret on record not to count as changed")
+	}
+	edited := testManagedSecret()
+	edited.ResourceVersion = "11"
+	if !ps.managedSecretChanged(id, edited) {
+		t.Fatalf("expected an edited managed Secret to count as changed")
+	}
+	if !ps.managedSecretChanged(id, nil) {
+		t.Fatalf("expected a deleted managed Secret to count as changed")
+	}
+	if ps.managedSecretChanged(testIdentity(testTokenRV, 2), edited) {
+		t.Fatalf("expected no change reported for another generation, which has nothing on record")
+	}
+}
+
 // The remembered v3 ETag describes the managed Secret as a v3 download left it. It must only
 // be offered as If-None-Match while the Secret is still that object at that resourceVersion.
 func TestPollStateV3ETagOnlyForTheSecretItDescribes(t *testing.T) {

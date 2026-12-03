@@ -190,6 +190,17 @@ func (ps *pollStates) managedSecretVerified(id pollIdentity, managedSecret *core
 	return exists && st.matches(id) && st.holds(managedSecret)
 }
 
+// managedSecretChanged reports whether a managed Secret is on record for this identity and
+// managedSecret is not that object at that resourceVersion: it has been deleted, replaced,
+// restored or edited since. It is false when nothing is on record, as on the first reconcile
+// after a restart.
+func (ps *pollStates) managedSecretChanged(id pollIdentity, managedSecret *corev1.Secret) bool {
+	ps.Lock()
+	defer ps.Unlock()
+	st, exists := ps.current(id)
+	return exists && st.matches(id) && st.secretRV != "" && !st.holds(managedSecret)
+}
+
 // v3ETag returns the ETag to send as If-None-Match on a v3 download, or "" when there is
 // none to trust. The ETag is only good while managedSecret is still as the v3 download that
 // returned it left it: after any other change a 304 would leave that change in place.

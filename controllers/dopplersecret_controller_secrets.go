@@ -425,8 +425,16 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	// rewritten to carry a new ETag. Either way the server would answer every resync in full.
 	// So the ETag of the last v3 download is remembered in memory and sent instead, while the
 	// managed secret is still as that download left it.
+	//
+	// A managed secret that is on record and has changed since gets no If-None-Match at all.
+	// The annotation of a secret v3 wrote is the server's own ETag, so sending it after a
+	// hand edit to the data would get a 304 and leave the edit in place. With nothing on
+	// record, as on the first reconcile after a restart, the annotation is sent as before, so
+	// a restart does not turn into a full download of everything.
 	if len(changes) == 0 {
-		if rememberedETag := r.PollStates.v3ETag(pollID, existingKubeSecret); rememberedETag != "" {
+		if r.PollStates.managedSecretChanged(pollID, existingKubeSecret) {
+			requestedSecretVersion = ""
+		} else if rememberedETag := r.PollStates.v3ETag(pollID, existingKubeSecret); rememberedETag != "" {
 			requestedSecretVersion = rememberedETag
 		}
 	}
@@ -436,6 +444,12 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	}
 	if !secretsResult.Modified {
 		log.Info("[-] Doppler secrets not modified.")
+		if existingKubeSecret != nil {
+			// The server confirmed the ETag that was sent. Putting the secret on record
+			// gives the baseline a later edit is measured against, which is the only one a
+			// server without v4 ever provides.
+			r.PollStates.recordV3Download(pollID, requestedSecretVersion, existingKubeSecret)
+		}
 		return nil
 	}
 
