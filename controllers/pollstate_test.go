@@ -593,28 +593,46 @@ func TestPollStateManagedSecretVerifiedOnlyForTheRecordedObjectAndVersion(t *tes
 	}
 }
 
-// A v3 download that wrote or verified the managed Secret records it and its ETag, and nothing
-// else: the poll etag stays usable and the failure count keeps counting v4 failures.
-func TestPollStateRecordV3DownloadKeepsEtagAndFailures(t *testing.T) {
+// A poll etag is only trusted for a managed Secret that a v4 download wrote or verified. A v3
+// download that leaves that Secret as it is keeps the etag. One that writes the Secret, or
+// finds it changed, drops the etag, so the next cycle downloads through v4. The failure count
+// keeps counting v4 failures either way.
+func TestPollStateRecordV3DownloadDropsTheEtagForAnotherRevision(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 	id := testIdentity(testTokenRV, 1)
 	ps.recordSuccess(id, testEtag, testManagedSecret())
 	ps.recordFailure(id)
 
-	written := testManagedSecret()
-	written.ResourceVersion = "11"
-	ps.recordV3Download(id, "v3-etag-1", written)
+	ps.recordV3Download(id, "v3-etag-1", testManagedSecret())
 
 	st, _ := ps.get(testKey)
 	if st.etag != testEtag || st.failures != 1 {
-		t.Fatalf("expected etag and failures kept, got %+v", st)
+		t.Fatalf("expected etag and failures kept for the revision v4 verified, got %+v", st)
+	}
+
+	written := testManagedSecret()
+	written.ResourceVersion = "11"
+	ps.recordV3Download(id, "v3-etag-2", written)
+
+	st, _ = ps.get(testKey)
+	if st.etag != "" {
+		t.Fatalf("expected the poll etag dropped for a revision v3 wrote, got %q", st.etag)
+	}
+	if st.failures != 1 {
+		t.Fatalf("expected failures kept, got %d", st.failures)
 	}
 	if !ps.managedSecretVerified(id, written) {
 		t.Fatalf("expected the Secret the v3 download wrote to be verified")
 	}
 	if ps.managedSecretVerified(id, testManagedSecret()) {
 		t.Fatalf("expected the earlier resourceVersion to stop being verified")
+	}
+	if _, ok := ps.shouldPoll(id); ok {
+		t.Fatalf("expected no poll after a v3 write")
+	}
+	if !ps.shouldAttemptAdoption(id) {
+		t.Fatalf("expected the cycle after a v3 write to download through v4")
 	}
 }
 

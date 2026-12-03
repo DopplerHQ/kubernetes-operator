@@ -221,12 +221,18 @@ func (ps *pollStates) recordSuccess(id pollIdentity, etag string, managedSecret 
 }
 
 // recordV3Download notes the managed Secret as written or verified by a v3 download, and the
-// ETag that download carried. The poll etag, the failure count and any sticky window are left
-// as they are.
+// ETag that download carried. The failure count and any sticky window are left as they are.
+//
+// A poll etag is only trusted for a Secret that a v4 download wrote or verified. It is kept
+// when v3 leaves that same revision in place, and dropped when v3 wrote the Secret or found
+// it changed, so the next cycle downloads through v4 rather than polling.
 func (ps *pollStates) recordV3Download(id pollIdentity, v3ETag string, managedSecret *corev1.Secret) {
 	ps.Lock()
 	defer ps.Unlock()
 	st := ps.resetForIdentity(id)
+	if !st.holds(managedSecret) {
+		st.etag = ""
+	}
 	st.v3ETag = v3ETag
 	st.secretUID = managedSecret.UID
 	st.secretRV = managedSecret.ResourceVersion

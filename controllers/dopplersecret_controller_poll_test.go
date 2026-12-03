@@ -281,6 +281,31 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(managed.ResourceVersion).To(Equal(adopted.ResourceVersion), "an unchanged managed secret must not be rewritten")
 	})
 
+	// A poll etag is only trusted for a secret that a v4 download wrote or verified.
+	It("downloads through v4 instead of polling in the cycle after a v3 write", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		// The poll is down and the secrets change, so v3 writes the managed secret.
+		stub.pollUnavailable = true
+		stub.secretsPayload = map[string]string{"HELLO": "planet", "DOPPLER_PROJECT": "proj", "DOPPLER_CONFIG": "cfg"}
+		stub.v3ETag = "v3-etag-2"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("planet")))
+		Expect(managed.Annotations[kubeSecretVersionAnnotation]).To(Equal("v3-etag-2"))
+
+		// The poll is back, and would call the etag of the earlier v4 download current.
+		stub.pollUnavailable = false
+		stub.pollStatus = "current"
+		pollsBefore := atomic.LoadInt32(&stub.pollRequests)
+		downloadsBefore := atomic.LoadInt32(&stub.v4Downloads)
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(pollsBefore), "an earlier v4 download's etag must not be trusted for a secret v3 wrote")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(downloadsBefore+1), "the cycle after a v3 write must download through v4")
+	})
+
 	It("downloads in full on v3 when the managed secret changed since its ETag was remembered", func() {
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
 		// The poll and the v4 download are both down, so only v3 can sync.
