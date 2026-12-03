@@ -317,6 +317,13 @@ func GetSecretsV4(context APIContext, project string, config string, nameTransfo
 		return &GetSecretsV4Result{SecretsResult: nil, APISupported: true, ConfigNotFound: true}, nil
 	}
 
+	if statusCode != http.StatusOK {
+		// The v4 download answers 200 or an error. Any other status (a 204 or 304 from
+		// something in between, say) carries no payload, and with a format set its empty
+		// body would be stored as the secrets file.
+		return nil, &APIError{Err: fmt.Errorf("%d status code; %d bytes", statusCode, len(response.Body)), Message: "Unable to load response"}
+	}
+
 	pollETag := response.HTTPResponse.Header.Get("X-Poll-ETag")
 
 	// Format defeats JSON parsing

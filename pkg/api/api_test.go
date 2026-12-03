@@ -291,6 +291,27 @@ func TestGetSecretsV4OtherErrorStatusReturnsError(t *testing.T) {
 	}
 }
 
+// A v4 download answers 200 or fails. Any other status has no payload to trust, and with a
+// format set its empty body would otherwise be stored as the secrets file.
+func TestGetSecretsV4RequiresStatusOK(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusNotModified} {
+		for _, format := range []string{"", "env"} {
+			t.Run(fmt.Sprintf("%d format=%q", status, format), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("X-Poll-ETag", testEtag)
+					w.WriteHeader(status)
+				}))
+				defer server.Close()
+
+				result, err := GetSecretsV4(testAPIContext(server.URL), "proj", "cfg", "", format, nil)
+				if err == nil {
+					t.Fatalf("expected an error for HTTP %d, got %+v", status, result.SecretsResult)
+				}
+			})
+		}
+	}
+}
+
 func TestGetSecretsV4FormatBypassesJSONParsing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

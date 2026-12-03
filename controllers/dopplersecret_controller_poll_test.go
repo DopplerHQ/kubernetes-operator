@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -222,6 +223,31 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
 	})
+
+	// --- A v4 download that answers anything but 200 has no payload. With a format set, an
+	// empty body must not be stored as the secrets file. ---
+
+	for _, status := range []int{http.StatusNoContent, http.StatusNotModified} {
+		It(fmt.Sprintf("leaves the managed secret alone when the v4 download answers %d", status), func() {
+			dsecret.Spec.Format = "env"
+			Expect(k8sClient.Update(ctx, &dsecret)).To(Succeed())
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dopplerSecName, Namespace: ns}, &dsecret)).To(Succeed())
+
+			Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+			managed := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+			Expect(managed.Data["DOPPLER_SECRETS_FILE"]).ToNot(BeEmpty())
+
+			stub.pollStatus = "changed"
+			stub.v4DownloadStatus = status
+			Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+			after := &corev1.Secret{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, after)).To(Succeed())
+			Expect(after.Data).To(Equal(managed.Data), "an unexpected v4 status must not overwrite the secrets file")
+			Expect(after.ResourceVersion).To(Equal(managed.ResourceVersion), "an unexpected v4 status must not rewrite the managed secret")
+		})
+	}
 
 	// --- Drift healing: the v3 flow reloads when the managed secret's labels or custom
 	// annotations stop matching the spec. A poll "current" must not skip that heal, and the
