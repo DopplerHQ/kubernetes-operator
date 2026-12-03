@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -503,17 +502,6 @@ func computeIdentityHash(dopplerSecret secretsv1alpha1.DopplerSecret, processors
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 }
 
-// newRandomVersion mints a fresh random 32-hex-character version token for the
-// secrets.doppler.com/version annotation using crypto/rand. No secret-derived material is
-// used: the value is opaque and unforgeable/unguessable from any other field.
-func newRandomVersion() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("Failed to generate random version: %w", err)
-	}
-	return hex.EncodeToString(buf), nil
-}
-
 // computeV4VersionAnnotation determines the secrets.doppler.com/version annotation value for
 // the v4 write path. The v4 download endpoint leaves SecretsResult.ETag empty (only PollETag
 // is populated, and PollETag is randomly minted per download and treated elsewhere as a
@@ -529,18 +517,19 @@ func newRandomVersion() (string, error) {
 //   - identical data (and an existing, non-empty version annotation) -> carry the existing
 //     annotation value forward unchanged, so no deployment reload is triggered;
 //   - differing data, or no existing Secret, or an empty existing annotation -> mint a fresh
-//     random 32-hex-character version so ReconcileDeployment sees a change and reloads.
+//     random version with crypto/rand, which holds no secret-derived material, so
+//     ReconcileDeployment sees a change and reloads.
 //
 // This is restart-safe (a controller restart naturally re-derives the same "unchanged"
 // outcome by comparing against the persisted Kubernetes Secret) and auth-method-independent.
-func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[string][]byte) (string, error) {
+func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[string][]byte) string {
 	if existingKubeSecret != nil {
 		existingVersion := existingKubeSecret.Annotations[kubeSecretVersionAnnotation]
 		if existingVersion != "" && secretDataEqual(existingKubeSecret.Data, newData) {
-			return existingVersion, nil
+			return existingVersion
 		}
 	}
-	return newRandomVersion()
+	return rand.Text()
 }
 
 // reconcilePollFirst runs the poll-first / v4-adoption logic. It returns handled=true when
@@ -570,7 +559,7 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 	// usable etag, still supports v4, and is past any sticky back-off. This retries transient
 	// first-adoption failures instead of permanently locking the resource onto v3.
 	if r.PollStates.shouldAttemptAdoption(uid, identityHash, generation) {
-		return r.reconcileV4Adoption(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
+		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
 	}
 
 	// State exists but neither poll nor adoption is eligible (empty etag while sticky, or
@@ -601,13 +590,6 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 	}
 
 	// PollChanged: download via v4 and apply.
-	return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
-}
-
-// reconcileV4Adoption performs the first-reconcile v4 download to adopt a resource into the
-// poll path.
-func (r *DopplerSecretReconciler) reconcileV4Adoption(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, uid types.UID, identityHash string, generation int64) (bool, error) {
-	log.Info("[/] First reconcile, attempting v4 adoption")
 	return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
 }
 
@@ -643,12 +625,6 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	}
 
 	secretsResult := v4Result.SecretsResult
-	if !secretsResult.Modified {
-		// v4 download always returns full secrets; treat non-modified defensively as a
-		// no-op success and record fresh state.
-		r.PollStates.recordSuccess(uid, secretsResult.PollETag, identityHash, generation)
-		return true, nil
-	}
 
 	// The v4 download endpoint leaves SecretsResult.ETag empty (only PollETag is populated,
 	// and PollETag is randomly minted per download and treated elsewhere as a capability
@@ -668,15 +644,7 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 		}
 		return false, nil
 	}
-	version, versionErr := computeV4VersionAnnotation(existingKubeSecret, newData)
-	if versionErr != nil {
-		log.Info("[-] Failed to compute version annotation for v4 download, falling back to v3 for this cycle")
-		if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
-			log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
-		}
-		return false, nil
-	}
-	secretsResult.ETag = version
+	secretsResult.ETag = computeV4VersionAnnotation(existingKubeSecret, newData)
 
 	log.Info("[/] Secrets downloaded via v4", "newVersion", secretsResult.ETag)
 	var writeErr error

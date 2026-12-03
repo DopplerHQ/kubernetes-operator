@@ -174,10 +174,7 @@ func TestGetTokenSecretDoesNotHintOnCacheError(t *testing.T) {
 func TestComputeV4VersionAnnotationFirstCreateIsNonEmpty(t *testing.T) {
 	newData := map[string][]byte{"HELLO": []byte("world")}
 
-	version, err := computeV4VersionAnnotation(nil, newData)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	version := computeV4VersionAnnotation(nil, newData)
 	if version == "" {
 		t.Fatalf("expected non-empty version on first create")
 	}
@@ -195,10 +192,7 @@ func TestComputeV4VersionAnnotationUnchangedWhenDataIdentical(t *testing.T) {
 	// Re-applying identical content (as if from a fresh process, i.e. no in-memory state
 	// carried over) must reproduce the same annotation value, since the comparison is
 	// against the persisted Kubernetes Secret rather than any process-local cache.
-	version, err := computeV4VersionAnnotation(existing, data)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	version := computeV4VersionAnnotation(existing, data)
 	if version != "existing-version-abc" {
 		t.Fatalf("expected version to carry forward unchanged, got %q", version)
 	}
@@ -213,10 +207,7 @@ func TestComputeV4VersionAnnotationChangesWhenDataDiffers(t *testing.T) {
 	}
 	newData := map[string][]byte{"HELLO": []byte("planet")}
 
-	version, err := computeV4VersionAnnotation(existing, newData)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	version := computeV4VersionAnnotation(existing, newData)
 	if version == "" {
 		t.Fatalf("expected non-empty version")
 	}
@@ -232,10 +223,7 @@ func TestComputeV4VersionAnnotationFreshWhenExistingAnnotationEmpty(t *testing.T
 		Data:       data,
 	}
 
-	version, err := computeV4VersionAnnotation(existing, data)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	version := computeV4VersionAnnotation(existing, data)
 	if version == "" {
 		t.Fatalf("expected a freshly-minted version when the existing annotation is empty, even though data is identical")
 	}
@@ -251,14 +239,8 @@ func TestComputeV4VersionAnnotationNotKeyedByAuthMaterial(t *testing.T) {
 		Data:       data,
 	}
 
-	v1, err := computeV4VersionAnnotation(existing, data)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	v2, err := computeV4VersionAnnotation(existing, data)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	v1 := computeV4VersionAnnotation(existing, data)
+	v2 := computeV4VersionAnnotation(existing, data)
 	if v1 != "v1" || v2 != "v1" {
 		t.Fatalf("expected stable carry-forward version across repeated calls, got %q and %q", v1, v2)
 	}
