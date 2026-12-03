@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -567,17 +568,32 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 	return false, nil
 }
 
+// errV4ConfigNotFound is the logged reason for a 404 from the v4 download.
+var errV4ConfigNotFound = stderrors.New("the server answered 404")
+
+// v4Failed logs why a v4 poll or download failed, counts the failure towards sticky v3 mode,
+// and reports the cycle as not handled so the caller falls back to v3. Without the reason in
+// the log, a 401, a timeout and a malformed payload all look the same. The poll etag is never
+// passed in, and the errors from pkg/api never contain it, so it cannot reach the log.
+func (r *DopplerSecretReconciler) v4Failed(log logr.Logger, uid types.UID, identityHash string, generation int64, message string, err error) (bool, error) {
+	reason := "unknown"
+	if err != nil {
+		reason = err.Error()
+	}
+	log.Info("[-] "+message+", falling back to v3 for this cycle", "error", reason)
+	if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
+		log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
+	}
+	return false, nil
+}
+
 // reconcilePoll consults the v4 poll endpoint for an existing, eligible resource. The etag
 // is supplied by the caller (copied out of poll state under the mutex by shouldPoll) so this
 // function never dereferences the shared *pollState.
 func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, uid types.UID, identityHash string, generation int64, etag string) (bool, error) {
 	pollResult, err := api.PollSecretsChange(apiContext, etag)
 	if err != nil || pollResult == api.PollUnavailable {
-		log.Info("[-] Poll unavailable, falling back to v3 for this cycle")
-		if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
-			log.Info("[-] Poll failures exceeded threshold, entering v3-only sticky mode")
-		}
-		return false, nil
+		return r.v4Failed(log, uid, identityHash, generation, "Poll unavailable", err)
 	}
 
 	if pollResult == api.PollCurrent {
@@ -602,11 +618,7 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, uid types.UID, identityHash string, generation int64) (bool, error) {
 	v4Result, apiErr := api.GetSecretsV4(apiContext, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
-		log.Info("[-] v4 download failed, falling back to v3 for this cycle")
-		if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
-			log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
-		}
-		return false, nil
+		return r.v4Failed(log, uid, identityHash, generation, "v4 download failed", apiErr)
 	}
 	if !v4Result.APISupported {
 		log.Info("[-] Server has no v4 support (501), entering v3-only sticky mode")
@@ -617,11 +629,7 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 		// 404: this config was not found (transient — deleted/recreated, not-yet-created, or
 		// genuinely missing). The server still supports v4, so treat it as a per-cycle
 		// failure (non-sticky) and fall through to v3; v4 is retried next cycle.
-		log.Info("[-] v4 config not found (404), falling back to v3 for this cycle")
-		if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
-			log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
-		}
-		return false, nil
+		return r.v4Failed(log, uid, identityHash, generation, "v4 config not found", errV4ConfigNotFound)
 	}
 
 	secretsResult := v4Result.SecretsResult
@@ -638,11 +646,7 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	}
 	newData, dataErr := GetKubeSecretData(*secretsResult, dopplerSecret.Spec.Processors, includeSecretsByDefault)
 	if dataErr != nil {
-		log.Info("[-] Failed to build Kubernetes secret data from v4 download, falling back to v3 for this cycle")
-		if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
-			log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
-		}
-		return false, nil
+		return r.v4Failed(log, uid, identityHash, generation, "Failed to build Kubernetes secret data from v4 download", dataErr)
 	}
 	secretsResult.ETag = computeV4VersionAnnotation(existingKubeSecret, newData)
 
