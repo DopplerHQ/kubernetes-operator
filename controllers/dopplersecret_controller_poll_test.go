@@ -31,6 +31,7 @@ type stubDopplerAPI struct {
 	pollStatus       string // "current" or "changed"
 	pollUnavailable  bool   // when true, /v4/secrets/poll returns 503 to simulate an outage
 	v4DownloadStatus int    // when non-zero, /v4/configs/config/secrets/download returns this status
+	omitPollETag     bool   // when true, the v4 download leaves out X-Poll-ETag, as the server does when its Redis is down
 	secretsPayload   map[string]string
 	pollETag         string
 	v3ETag           string
@@ -66,7 +67,9 @@ func newStubDopplerAPI() *stubDopplerAPI {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Poll-ETag", s.pollETag)
+		if !s.omitPollETag {
+			w.Header().Set("X-Poll-ETag", s.pollETag)
+		}
 		_ = json.NewEncoder(w).Encode(s.secretsPayload)
 	})
 	mux.HandleFunc("/v3/configs/config/secrets/download", func(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +225,27 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, recreated)).To(Succeed(), "a missing managed secret must be recreated even when the poll reports current")
 		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
+	})
+
+	// --- The server leaves out X-Poll-ETag when it cannot store one. Such a download gives
+	// nothing to poll against, so it counts as a v4 failure and backs off like one. ---
+
+	It("counts a v4 download without a poll etag as a failure and goes sticky after three", func() {
+		stub.omitPollETag = true
+
+		for resync := 0; resync < 4; resync++ {
+			Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		}
+
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(3)), "three downloads without a poll etag must stop the fourth resync trying v4")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(4)), "every resync must still sync through v3")
+		st, ok := rec.PollStates.get(dsecret.UID)
+		Expect(ok).To(BeTrue())
+		Expect(st.stickyUntil.IsZero()).To(BeFalse(), "three downloads without a poll etag must go sticky")
+
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 	})
 
 	// --- An empty config. GetKubeSecretData builds an empty map, and the API server hands

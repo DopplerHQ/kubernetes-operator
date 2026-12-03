@@ -571,6 +571,9 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 // errV4ConfigNotFound is the logged reason for a 404 from the v4 download.
 var errV4ConfigNotFound = stderrors.New("the server answered 404")
 
+// errV4NoPollETag is the logged reason for a v4 download without an X-Poll-ETag header.
+var errV4NoPollETag = stderrors.New("the response had no X-Poll-ETag header")
+
 // v4Failed logs why a v4 poll or download failed, counts the failure towards sticky v3 mode,
 // and reports the cycle as not handled so the caller falls back to v3. Without the reason in
 // the log, a 401, a timeout and a malformed payload all look the same. The poll etag is never
@@ -633,6 +636,12 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	}
 
 	secretsResult := v4Result.SecretsResult
+	if secretsResult.PollETag == "" {
+		// The server leaves out X-Poll-ETag when it cannot store one, so the next resync
+		// would have nothing to poll against and would download again. Counting this as a
+		// failure lets three in a row back off to v3 like any other v4 failure.
+		return r.v4Failed(log, uid, identityHash, generation, "v4 download returned no poll etag", errV4NoPollETag)
+	}
 
 	// The v4 download endpoint leaves SecretsResult.ETag empty (only PollETag is populated,
 	// and PollETag is randomly minted per download and treated elsewhere as a capability
