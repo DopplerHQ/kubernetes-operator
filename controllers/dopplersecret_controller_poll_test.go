@@ -208,6 +208,21 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(versionAfter).ToNot(Equal(versionBefore), "version annotation must change when payload changes")
 	})
 
+	It("recreates a managed secret deleted while the poll reports current", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, managed)).To(Succeed())
+
+		stub.pollStatus = "current"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		recreated := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, recreated)).To(Succeed(), "a missing managed secret must be recreated even when the poll reports current")
+		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
+		Expect(recreated.UID).ToNot(Equal(managed.UID))
+	})
+
 	// --- Drift healing: the v3 flow reloads when the managed secret's labels or custom
 	// annotations stop matching the spec. A poll "current" must not skip that heal, and the
 	// heal must go through v4 so identical data keeps its version annotation and no
