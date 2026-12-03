@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -177,6 +178,40 @@ func TestPollSecretsChangeEtagNeverInURL(t *testing.T) {
 	}
 	if capturedRawQuery != "" {
 		t.Fatalf("expected no query params, got %s", capturedRawQuery)
+	}
+}
+
+// The poll etag is a bearer capability. Following a redirect would send it to whatever origin
+// the redirect names, and trust that origin's answer.
+func TestPollSecretsChangeDoesNotFollowRedirects(t *testing.T) {
+	var targetRequests int32
+	var forwardedEtag string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetRequests, 1)
+		forwardedEtag = r.Header.Get("If-None-Match")
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer target.Close()
+
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("%d", status), func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/v4/secrets/poll", status)
+			}))
+			defer origin.Close()
+
+			result, err := PollSecretsChange(testAPIContext(origin.URL), testEtag)
+
+			if result != PollUnavailable {
+				t.Errorf("expected PollUnavailable for a redirect, got %v", result)
+			}
+			if err == nil {
+				t.Errorf("expected an error for a redirect")
+			}
+			if requests := atomic.LoadInt32(&targetRequests); requests != 0 {
+				t.Errorf("expected the redirect not to be followed, but the target got %d requests with If-None-Match %q", requests, forwardedEtag)
+			}
+		})
 	}
 }
 

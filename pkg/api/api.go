@@ -228,6 +228,12 @@ func PollSecretsChange(context APIContext, etag string) (PollResult, error) {
 	client := &http.Client{
 		Timeout:   pollTimeout,
 		Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: tlsConfig},
+		// The etag is a bearer capability. Following a redirect would forward it to another
+		// origin and trust that origin's answer, so a redirect is returned as it is and
+		// reported as PollUnavailable below.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	resp, err := client.Do(req)
