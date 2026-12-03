@@ -17,12 +17,14 @@ limitations under the License.
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -453,7 +455,7 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 		if dataErr != nil {
 			return fmt.Errorf("Failed to build Kubernetes secret data: %w", dataErr)
 		}
-		if reflect.DeepEqual(existingKubeSecret.Data, newData) {
+		if secretDataEqual(existingKubeSecret.Data, newData) {
 			log.Info("[-] Doppler secrets unchanged after v3 fallback, skipping write to avoid spurious reload", "oldVersion", secretVersion, "fetchedVersion", secretsResult.ETag)
 			return nil
 		}
@@ -466,6 +468,13 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	} else {
 		return r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult)
 	}
+}
+
+// secretDataEqual reports whether two managed secret data maps hold the same keys and bytes.
+// reflect.DeepEqual tells a nil map from an empty one, which is the difference between the
+// empty map GetKubeSecretData builds and the absent one the API server returns.
+func secretDataEqual(a map[string][]byte, b map[string][]byte) bool {
+	return maps.EqualFunc(a, b, bytes.Equal)
 }
 
 // computeIdentityHash builds the identity hash gating the poll path. Reuses the same
@@ -527,7 +536,7 @@ func newRandomVersion() (string, error) {
 func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[string][]byte) (string, error) {
 	if existingKubeSecret != nil {
 		existingVersion := existingKubeSecret.Annotations[kubeSecretVersionAnnotation]
-		if existingVersion != "" && reflect.DeepEqual(existingKubeSecret.Data, newData) {
+		if existingVersion != "" && secretDataEqual(existingKubeSecret.Data, newData) {
 			return existingVersion, nil
 		}
 	}

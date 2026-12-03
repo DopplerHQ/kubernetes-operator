@@ -224,6 +224,48 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
 	})
 
+	// --- An empty config. GetKubeSecretData builds an empty map, and the API server hands
+	// the stored secret back with no data map at all. The two must compare as equal, or every
+	// download gives the secret a new version and reloads its deployments. ---
+
+	// adoptEmptySecret syncs a config with no secrets and returns the managed secret's version.
+	adoptEmptySecret := func() string {
+		stub.secretsPayload = map[string]string{}
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(BeEmpty())
+		Expect(managed.Annotations[kubeSecretVersionAnnotation]).ToNot(BeEmpty())
+		return managed.Annotations[kubeSecretVersionAnnotation]
+	}
+
+	managedSecretVersion := func() string {
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		return managed.Annotations[kubeSecretVersionAnnotation]
+	}
+
+	It("keeps the version of an empty managed secret across a v4 download", func() {
+		versionBefore := adoptEmptySecret()
+
+		stub.pollStatus = "changed"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
+		Expect(managedSecretVersion()).To(Equal(versionBefore), "an empty secret that is still empty must keep its version")
+	})
+
+	It("keeps the version of an empty managed secret across a v3 fallback", func() {
+		versionBefore := adoptEmptySecret()
+
+		stub.pollUnavailable = true
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)))
+		Expect(managedSecretVersion()).To(Equal(versionBefore), "an empty secret that is still empty must keep its version")
+	})
+
 	// --- A v4 download that answers anything but 200 has no payload. With a format set, an
 	// empty body must not be stored as the secrets file. ---
 
