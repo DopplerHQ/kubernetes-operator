@@ -247,23 +247,23 @@ func TestPollStateUnsupportedGoesStickyImmediately(t *testing.T) {
 	}
 	// Even with matching identity/gen, a sticky state must not poll.
 	if _, ok := ps.shouldPoll(testIdentity(testTokenRV, 1)); ok {
-		t.Fatalf("expected shouldPoll=false when sticky after 404/501")
+		t.Fatalf("expected shouldPoll=false when sticky after 501")
 	}
 }
 
-// TestPollStateUnsupportedSelfHealsAfterStickyExpiry is Finding 3: a 404/501 (server has no
-// v4 support) must NOT be a permanent condition, since the operator can be released before
-// the server-side v4 flag is turned on. Sticky here behaves exactly like any other failure
-// mode: once the sticky window expires, adoption is re-probed. A repeat 404/501 re-enters
-// sticky; a success resumes the v4 path.
+// TestPollStateUnsupportedSelfHealsAfterStickyExpiry is Finding 3: a 501 (the server's
+// signal to stop using v4) must NOT be a permanent condition, since the server can allow v4
+// again later. Sticky here behaves exactly like any other failure mode: once the sticky
+// window expires, adoption is re-probed. A repeat 501 re-enters sticky; a success resumes
+// the v4 path.
 func TestPollStateUnsupportedSelfHealsAfterStickyExpiry(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	// 404/501 -> sticky.
+	// 501 -> sticky.
 	ps.recordUnsupported(testIdentity(testTokenRV, 1))
 	if ps.shouldAttemptAdoption(testIdentity(testTokenRV, 1)) {
-		t.Fatalf("expected adoption NOT eligible immediately after 404/501")
+		t.Fatalf("expected adoption NOT eligible immediately after 501")
 	}
 
 	// Just before expiry: still sticky.
@@ -278,10 +278,10 @@ func TestPollStateUnsupportedSelfHealsAfterStickyExpiry(t *testing.T) {
 		t.Fatalf("expected adoption eligible again after sticky expiry (self-heal re-probe)")
 	}
 
-	// Another 404/501 re-enters sticky, exactly as before.
+	// Another 501 re-enters sticky, exactly as before.
 	ps.recordUnsupported(testIdentity(testTokenRV, 1))
 	if ps.shouldAttemptAdoption(testIdentity(testTokenRV, 1)) {
-		t.Fatalf("expected adoption NOT eligible again immediately after a second 404/501")
+		t.Fatalf("expected adoption NOT eligible again immediately after a second 501")
 	}
 
 	// Expire again, then a clean success on the re-probe resumes the v4 path.
@@ -392,7 +392,7 @@ func TestPollStateAdoptionNotEligibleAfterSuccess(t *testing.T) {
 	}
 }
 
-// TestPollStateAdoptionEligibleWhenUnsupportedAfterStickyExpiry is Finding 3: a 404/501
+// TestPollStateAdoptionEligibleWhenUnsupportedAfterStickyExpiry is Finding 3: a 501
 // must not permanently exclude a resource from adoption. This supersedes the old
 // "NotEligibleWhenUnsupported" expectation from the now-removed permanent v4Supported flag:
 // an operator released before the server-side v4 flag is turned on must self-heal once the
@@ -405,7 +405,7 @@ func TestPollStateAdoptionEligibleWhenUnsupportedAfterStickyExpiry(t *testing.T)
 
 	now = now.Add(stickyBaseDuration + time.Second)
 	if !ps.shouldAttemptAdoption(testIdentity(testTokenRV, 1)) {
-		t.Fatalf("expected adoption eligible again after sticky expiry, even after a 404/501 (self-heal re-probe)")
+		t.Fatalf("expected adoption eligible again after sticky expiry, even after a 501 (self-heal re-probe)")
 	}
 }
 
@@ -485,7 +485,7 @@ func TestPollStateRecordFailureAfterIdentityChangeEngagesStickyAfterThreeFailure
 }
 
 // TestPollStateRecordUnsupportedAfterIdentityChangeRebindsState proves the same reset
-// applies on the recordUnsupported (404/501) path.
+// applies on the recordUnsupported (501) path.
 func TestPollStateRecordUnsupportedAfterIdentityChangeRebindsState(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)

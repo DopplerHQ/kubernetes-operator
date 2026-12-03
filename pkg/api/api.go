@@ -253,26 +253,24 @@ func PollSecretsChange(context APIContext, etag string) (PollResult, error) {
 // GetSecretsV4Result is the result of a GetSecretsV4 call.
 type GetSecretsV4Result struct {
 	SecretsResult *models.SecretsResult
-	// APISupported is false ONLY when the server responded 501 (Not Implemented),
-	// indicating the server has no v4 route at all; this is a durable/sticky signal and
-	// callers should fall back to GetSecrets (v3). It remains true for 404.
+	// APISupported is false ONLY when the server responded 501 (Not Implemented). The design
+	// reserves 501 as the server's signal to stop using v4, and no server sends it today.
+	// Callers treat it as sticky and fall back to GetSecrets (v3). It remains true for 404.
 	APISupported bool
-	// ConfigNotFound is true when the server responded 404, meaning this specific
-	// project/config was not found (e.g. a deleted-then-recreated config, a not-yet-created
-	// config, or a genuinely-missing config now that the v4 endpoint no longer auto-creates
-	// missing configs). This is a transient, per-config condition — NOT a v4-unsupported
-	// signal — so callers should fall back to v3 for this cycle and retry v4 next cycle
-	// rather than permanently pinning the resource to v3.
+	// ConfigNotFound is true when the server responded 404. A v4 server answers 404 for a
+	// config that does not exist, since v4 never creates one (v3 creates a personal config
+	// on first access). A server with v4 switched off, or one that predates v4, answers 404
+	// too. Either way callers fall back to v3 for this cycle and retry v4 on the next,
+	// rather than pinning the resource to v3 at once.
 	ConfigNotFound bool
 }
 
 // GetSecretsV4 mirrors GetSecrets but downloads against the v4 endpoint, which never
 // accepts If-None-Match and instead returns a fresh etag via the X-Poll-ETag response
-// header (empty when the response includes dynamic secret leases). A 501 response means
-// the server has no v4 route and is reported via APISupported=false (not an error). A 404
-// response means the specific config was not found and is reported via ConfigNotFound=true
-// (with APISupported left true); both are surfaced without an error so the caller can fall
-// back to GetSecrets, but only 501 is the sticky v3-only signal.
+// header (empty when the server could not store one). A 501 response is reported via
+// APISupported=false and a 404 response via ConfigNotFound=true (with APISupported left
+// true). Neither is an error, so the caller can fall back to GetSecrets, but only 501 is the
+// sticky v3-only signal. Any status other than those and 200 is an error.
 func GetSecretsV4(context APIContext, project string, config string, nameTransformer string, format string, secrets []string) (*GetSecretsV4Result, *APIError) {
 	params := secretsDownloadParams(project, config, nameTransformer, format, secrets)
 
@@ -280,11 +278,11 @@ func GetSecretsV4(context APIContext, project string, config string, nameTransfo
 	if err != nil {
 		switch err.StatusCode {
 		case http.StatusNotImplemented:
-			// No v4 route on the server: durable/sticky signal, fall back to v3 permanently.
+			// Reserved as the server's signal to stop using v4: sticky, fall back to v3.
 			return &GetSecretsV4Result{SecretsResult: nil, APISupported: false}, nil
 		case http.StatusNotFound:
-			// This specific config was not found: transient/per-config, fall back to v3 for
-			// this cycle only and retry v4 next cycle. Server still supports v4.
+			// No such config, or no v4 on this server: fall back to v3 for this cycle and
+			// retry v4 on the next.
 			return &GetSecretsV4Result{SecretsResult: nil, APISupported: true, ConfigNotFound: true}, nil
 		}
 		return nil, err

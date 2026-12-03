@@ -546,13 +546,12 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id)
 	}
 
-	// State exists but neither poll nor adoption is eligible (empty etag while sticky, or
-	// v4 unsupported): fall through to v3.
+	// State exists and is sticky: fall through to v3.
 	return false, nil
 }
 
 // errV4ConfigNotFound is the logged reason for a 404 from the v4 download.
-var errV4ConfigNotFound = stderrors.New("the server answered 404")
+var errV4ConfigNotFound = stderrors.New("the server answered 404: no such config, or v4 is not available")
 
 // errV4NoPollETag is the logged reason for a v4 download without an X-Poll-ETag header.
 var errV4NoPollETag = stderrors.New("the response had no X-Poll-ETag header")
@@ -598,25 +597,26 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 // downloadV4AndApply downloads secrets via v4 and writes the managed secret using the exact
 // same create/update path as the v3 flow, unless the managed secret already holds the same
 // data and matches the spec (changes is empty). On a clean success it records fresh poll state.
-// On 501 (no v4 route) it flags v4 unsupported (sticky) and returns handled=false. On a 404
-// (config not found) or any other error it records a NON-sticky failure and returns
-// handled=false so the resource retries v4 next cycle rather than being pinned to v3. In all
-// non-success cases the caller falls through to v3 for this cycle.
+// On 501, which the design reserves as the server's signal to stop using v4, it goes sticky at
+// once and returns handled=false. On a 404 (no such config, or a server without v4), a
+// download without a poll etag, or any other error it counts a failure and returns
+// handled=false, so the resource retries v4 next cycle and goes sticky after three in a row.
+// In all non-success cases the caller falls through to v3 for this cycle.
 func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
 	v4Result, apiErr := api.GetSecretsV4(apiContext, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
 		return r.v4Failed(log, id, "v4 download failed", apiErr)
 	}
 	if !v4Result.APISupported {
-		log.Info("[-] Server has no v4 support (501), entering v3-only sticky mode")
+		log.Info("[-] Server answered 501 to stop v4 use, entering v3-only sticky mode")
 		r.PollStates.recordUnsupported(id)
 		return false, nil
 	}
 	if v4Result.ConfigNotFound {
-		// 404: this config was not found (transient — deleted/recreated, not-yet-created, or
-		// genuinely missing). The server still supports v4, so treat it as a per-cycle
-		// failure (non-sticky) and fall through to v3; v4 is retried next cycle.
-		return r.v4Failed(log, id, "v4 config not found", errV4ConfigNotFound)
+		// 404: no such config (v4 never creates one), or a server with v4 switched off or
+		// predating it. Counted as an ordinary failure: v3 serves this cycle, v4 is retried
+		// on the next, and three in a row go sticky.
+		return r.v4Failed(log, id, "v4 download failed", errV4ConfigNotFound)
 	}
 
 	secretsResult := v4Result.SecretsResult

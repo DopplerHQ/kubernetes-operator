@@ -300,7 +300,7 @@ func TestGetSecretsV4NotImplementedMeansAPIUnsupported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error for 501 (caller falls back to v3), got %+v", err)
 	}
-	// A 501 means the server has no v4 route at all — the durable/sticky signal.
+	// A 501 is reserved as the server's signal to stop using v4: the sticky signal.
 	if result.APISupported {
 		t.Fatalf("expected APISupported to be false on 501")
 	}

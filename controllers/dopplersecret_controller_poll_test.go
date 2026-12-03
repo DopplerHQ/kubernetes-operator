@@ -714,8 +714,9 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(managedAfter.Annotations[kubeSecretVersionAnnotation]).ToNot(Equal(versionBefore))
 	})
 
-	// --- 404-vs-501 sticky distinction: a 404 (config not found) is transient and must NOT
-	// pin the resource to v3-only sticky mode, while a 501 (no v4 route) is durable and must.
+	// --- 404-vs-501 sticky distinction: a 404 (no such config, or a server without v4) must
+	// NOT pin the resource to v3-only sticky mode at once, while a 501 (reserved as the
+	// server's signal to stop using v4) must.
 	// Both fall through to v3 for the cycle so the reconcile never breaks. ---
 
 	It("does NOT enter v3-only sticky mode when v4 adoption gets a 404 (config not found)", func() {
@@ -735,7 +736,7 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(rec.PollStates.shouldAttemptAdoption(storedIdentity(rec, dsecret))).To(BeTrue(), "404 must leave the resource eligible to retry v4")
 	})
 
-	It("enters v3-only sticky mode when v4 adoption gets a 501 (no v4 route)", func() {
+	It("enters v3-only sticky mode when v4 adoption gets a 501", func() {
 		stub.v4DownloadStatus = http.StatusNotImplemented
 
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())

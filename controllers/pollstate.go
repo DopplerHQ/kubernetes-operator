@@ -152,10 +152,11 @@ func (ps *pollStates) shouldPoll(id pollIdentity) (etag string, ok bool) {
 // exists yet, or a state exists that has never produced a usable etag and is not currently
 // sticky. This lets a transient first-adoption failure be retried on subsequent reconciles
 // instead of permanently locking the resource onto v3. The sticky window is honored
-// identically to shouldPoll so that 404/501 (unsupported) resources back off the same way
-// as any other repeated failure, and are re-probed once the sticky window expires (a
-// server can gain v4 support after the operator was rolled out, e.g. a feature-flag
-// flip) rather than being permanently excluded. The check runs entirely under the lock.
+// identically to shouldPoll, so a resource told to stop by a 501 backs off the same way as
+// one that failed three times in a row (as it does against a server without v4, which
+// answers 404). Both are re-probed once the sticky window expires (a server can gain v4
+// support after the operator was rolled out, e.g. a feature-flag flip) rather than being
+// permanently excluded. The check runs entirely under the lock.
 func (ps *pollStates) shouldAttemptAdoption(id pollIdentity) bool {
 	ps.Lock()
 	defer ps.Unlock()
@@ -172,7 +173,7 @@ func (ps *pollStates) shouldAttemptAdoption(id pollIdentity) bool {
 	if st.etag != "" {
 		return false
 	}
-	// Back off while sticky (e.g. after 3 consecutive adoption failures, or a 404/501).
+	// Back off while sticky (after 3 consecutive failures, or a 501).
 	if ps.nowFn().Before(st.stickyUntil) {
 		return false
 	}
@@ -284,12 +285,13 @@ func (ps *pollStates) recordFailure(id pollIdentity) bool {
 	return false
 }
 
-// recordUnsupported flags a resource's server as lacking v4 support (404/501) and puts it
-// into sticky mode immediately, creating a state entry if one does not yet exist (and
-// resetting a stale identity/generation first, mirroring recordFailure). Sticky here is
-// symmetric with every other failure mode: after the sticky window expires,
-// shouldAttemptAdoption re-probes v4 support, so a server that gains v4 support later (or a
-// transient 404/501) self-heals instead of being permanently excluded.
+// recordUnsupported puts a resource into sticky mode at once, for a server that answered
+// 501. The design reserves 501 as the server's signal to stop using v4. No server sends it
+// today: one with v4 switched off answers 404, which recordFailure counts instead. A state
+// entry is created if one does not yet exist (and a stale one reset first, mirroring
+// recordFailure). Sticky here is symmetric with every other failure mode: after the sticky
+// window expires, shouldAttemptAdoption re-probes v4, so the resource resumes v4 once the
+// server stops answering 501 instead of being permanently excluded.
 func (ps *pollStates) recordUnsupported(id pollIdentity) {
 	ps.Lock()
 	defer ps.Unlock()
