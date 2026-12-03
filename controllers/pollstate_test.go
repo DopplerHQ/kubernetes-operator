@@ -593,9 +593,9 @@ func TestPollStateManagedSecretVerifiedOnlyForTheRecordedObjectAndVersion(t *tes
 	}
 }
 
-// A v3 download that wrote or verified the managed Secret records it, and nothing else: the
-// poll etag stays usable and the failure count keeps counting v4 failures.
-func TestPollStateRecordManagedSecretKeepsEtagAndFailures(t *testing.T) {
+// A v3 download that wrote or verified the managed Secret records it and its ETag, and nothing
+// else: the poll etag stays usable and the failure count keeps counting v4 failures.
+func TestPollStateRecordV3DownloadKeepsEtagAndFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 	id := testIdentity(testTokenRV, 1)
@@ -604,7 +604,7 @@ func TestPollStateRecordManagedSecretKeepsEtagAndFailures(t *testing.T) {
 
 	written := testManagedSecret()
 	written.ResourceVersion = "11"
-	ps.recordManagedSecret(id, written)
+	ps.recordV3Download(id, "v3-etag-1", written)
 
 	st, _ := ps.get(testKey)
 	if st.etag != testEtag || st.failures != 1 {
@@ -615,5 +615,58 @@ func TestPollStateRecordManagedSecretKeepsEtagAndFailures(t *testing.T) {
 	}
 	if ps.managedSecretVerified(id, testManagedSecret()) {
 		t.Fatalf("expected the earlier resourceVersion to stop being verified")
+	}
+}
+
+// The remembered v3 ETag describes the managed Secret as a v3 download left it. It must only
+// be offered as If-None-Match while the Secret is still that object at that resourceVersion.
+func TestPollStateV3ETagOnlyForTheSecretItDescribes(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+
+	if etag := ps.v3ETag(id, testManagedSecret()); etag != "" {
+		t.Fatalf("expected no v3 ETag before a v3 download, got %q", etag)
+	}
+
+	ps.recordV3Download(id, "v3-etag-1", testManagedSecret())
+
+	if etag := ps.v3ETag(id, testManagedSecret()); etag != "v3-etag-1" {
+		t.Fatalf("expected the remembered v3 ETag, got %q", etag)
+	}
+	if etag := ps.v3ETag(id, nil); etag != "" {
+		t.Fatalf("expected no v3 ETag for a missing managed Secret, got %q", etag)
+	}
+	edited := testManagedSecret()
+	edited.ResourceVersion = "11"
+	if etag := ps.v3ETag(id, edited); etag != "" {
+		t.Fatalf("expected no v3 ETag for an edited managed Secret, got %q", etag)
+	}
+	if etag := ps.v3ETag(testIdentity(testTokenRV, 2), testManagedSecret()); etag != "" {
+		t.Fatalf("expected no v3 ETag after a spec change, got %q", etag)
+	}
+	if etag := ps.v3ETag(testIdentity("token-rv-2", 1), testManagedSecret()); etag != "" {
+		t.Fatalf("expected no v3 ETag after a token change, got %q", etag)
+	}
+}
+
+// A v4 download that leaves the managed Secret alone keeps the v3 ETag. One that writes the
+// Secret drops it, because the ETag no longer describes what the Secret holds.
+func TestPollStateV4SuccessKeepsV3ETagOnlyWhenTheSecretDidNotMove(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordV3Download(id, "v3-etag-1", testManagedSecret())
+
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+	if etag := ps.v3ETag(id, testManagedSecret()); etag != "v3-etag-1" {
+		t.Fatalf("expected the v3 ETag kept when v4 verified the same Secret, got %q", etag)
+	}
+
+	rewritten := testManagedSecret()
+	rewritten.ResourceVersion = "11"
+	ps.recordSuccess(id, "etag-2", rewritten)
+	if etag := ps.v3ETag(id, rewritten); etag != "" {
+		t.Fatalf("expected the v3 ETag dropped once v4 rewrote the Secret, got %q", etag)
 	}
 }

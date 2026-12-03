@@ -418,8 +418,18 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 		return pollErr
 	}
 
-	// Existing v3 flow (unchanged). Reached on the no-state/identity-mismatch/sticky/
-	// v4-failure paths.
+	// Existing v3 flow. Reached on the sticky and v4-failure paths.
+	//
+	// The version annotation cannot always serve as If-None-Match here: a secret last written
+	// through v4 carries a local version, and a secret whose data is unchanged is not
+	// rewritten to carry a new ETag. Either way the server would answer every resync in full.
+	// So the ETag of the last v3 download is remembered in memory and sent instead, while the
+	// managed secret is still as that download left it.
+	if len(changes) == 0 {
+		if rememberedETag := r.PollStates.v3ETag(pollID, existingKubeSecret); rememberedETag != "" {
+			requestedSecretVersion = rememberedETag
+		}
+	}
 	secretsResult, apiErr := api.GetSecrets(*apiContext, requestedSecretVersion, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
 		return apiErr
@@ -450,7 +460,7 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	// those cases require rewriting metadata regardless of secret data equality.
 	if existingKubeSecret != nil && len(changes) == 0 && secretDataEqual(existingKubeSecret.Data, secretData) {
 		log.Info("[-] Doppler secrets unchanged after v3 fallback, skipping write to avoid spurious reload", "oldVersion", secretVersion, "fetchedVersion", secretsResult.ETag)
-		r.PollStates.recordManagedSecret(pollID, existingKubeSecret)
+		r.PollStates.recordV3Download(pollID, secretsResult.ETag, existingKubeSecret)
 		return nil
 	}
 
@@ -466,7 +476,7 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	if writeErr != nil {
 		return writeErr
 	}
-	r.PollStates.recordManagedSecret(pollID, writtenKubeSecret)
+	r.PollStates.recordV3Download(pollID, secretsResult.ETag, writtenKubeSecret)
 	return nil
 }
 

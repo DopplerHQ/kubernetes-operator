@@ -38,6 +38,19 @@ type pollState struct {
 	// resourceVersion: anything else has been deleted, restored or edited since.
 	secretUID types.UID
 	secretRV  string
+
+	// v3ETag is the ETag of the last v3 download that wrote or verified the managed Secret.
+	// It is kept here, apart from the version annotation that drives deployment reloads: a
+	// Secret last written through v4 carries a local version the server would never match,
+	// and a Secret whose data is unchanged is not rewritten to carry a new ETag.
+	v3ETag string
+}
+
+// holds reports whether managedSecret is the object, at the resourceVersion, recorded in the
+// state.
+func (st *pollState) holds(managedSecret *corev1.Secret) bool {
+	return managedSecret != nil && st.secretRV != "" &&
+		st.secretUID == managedSecret.UID && st.secretRV == managedSecret.ResourceVersion
 }
 
 // matches reports whether the state was recorded for the spec and token id carries.
@@ -173,35 +186,47 @@ func (ps *pollStates) managedSecretVerified(id pollIdentity, managedSecret *core
 	ps.Lock()
 	defer ps.Unlock()
 	st, exists := ps.current(id)
-	if !exists || !st.matches(id) || managedSecret == nil || st.secretRV == "" {
-		return false
-	}
-	return st.secretUID == managedSecret.UID && st.secretRV == managedSecret.ResourceVersion
+	return exists && st.matches(id) && st.holds(managedSecret)
 }
 
-// recordSuccess (re)creates fresh state after a successful v4 adoption or changed-download.
-// It stores the new etag and the managed Secret as written or verified, clears failures, and
-// marks the resource non-sticky.
+// v3ETag returns the ETag to send as If-None-Match on a v3 download, or "" when there is
+// none to trust. The ETag is only good while managedSecret is still as the v3 download that
+// returned it left it: after any other change a 304 would leave that change in place.
+func (ps *pollStates) v3ETag(id pollIdentity, managedSecret *corev1.Secret) string {
+	ps.Lock()
+	defer ps.Unlock()
+	st, exists := ps.current(id)
+	if !exists || !st.matches(id) || !st.holds(managedSecret) {
+		return ""
+	}
+	return st.v3ETag
+}
+
+// recordSuccess records a successful v4 adoption or changed-download: the new etag and the
+// managed Secret as written or verified. It clears failures and marks the resource
+// non-sticky. A remembered v3 ETag is kept only if the managed Secret has not moved since.
 func (ps *pollStates) recordSuccess(id pollIdentity, etag string, managedSecret *corev1.Secret) {
 	ps.Lock()
 	defer ps.Unlock()
-	ps.m[id.key] = &pollState{
-		uid:           id.uid,
-		generation:    id.generation,
-		tokenSecretRV: id.tokenSecretRV,
-		etag:          etag,
-		failures:      0,
-		secretUID:     managedSecret.UID,
-		secretRV:      managedSecret.ResourceVersion,
+	st := ps.resetForIdentity(id)
+	if !st.holds(managedSecret) {
+		st.v3ETag = ""
 	}
+	st.etag = etag
+	st.failures = 0
+	st.stickyUntil = time.Time{}
+	st.secretUID = managedSecret.UID
+	st.secretRV = managedSecret.ResourceVersion
 }
 
-// recordManagedSecret notes the managed Secret as written or verified by a v3 download. The
-// poll etag, the failure count and any sticky window are left as they are.
-func (ps *pollStates) recordManagedSecret(id pollIdentity, managedSecret *corev1.Secret) {
+// recordV3Download notes the managed Secret as written or verified by a v3 download, and the
+// ETag that download carried. The poll etag, the failure count and any sticky window are left
+// as they are.
+func (ps *pollStates) recordV3Download(id pollIdentity, v3ETag string, managedSecret *corev1.Secret) {
 	ps.Lock()
 	defer ps.Unlock()
 	st := ps.resetForIdentity(id)
+	st.v3ETag = v3ETag
 	st.secretUID = managedSecret.UID
 	st.secretRV = managedSecret.ResourceVersion
 }

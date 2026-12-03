@@ -27,7 +27,8 @@ import (
 type stubDopplerAPI struct {
 	server           *httptest.Server
 	v4Downloads      int32
-	v3Downloads      int32
+	v3Downloads      int32 // v3 requests answered in full
+	v3NotModified    int32 // v3 requests answered 304 because If-None-Match matched the ETag
 	pollRequests     int32
 	pollStatus       string // "current" or "changed"
 	pollUnavailable  bool   // when true, /v4/secrets/poll returns 503 to simulate an outage
@@ -74,6 +75,11 @@ func newStubDopplerAPI() *stubDopplerAPI {
 		_ = json.NewEncoder(w).Encode(s.secretsPayload)
 	})
 	mux.HandleFunc("/v3/configs/config/secrets/download", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == s.v3ETag {
+			atomic.AddInt32(&s.v3NotModified, 1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		atomic.AddInt32(&s.v3Downloads, 1)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", s.v3ETag)
@@ -251,6 +257,50 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, recreated)).To(Succeed(), "a missing managed secret must be recreated even when the poll reports current")
 		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
+	})
+
+	// --- v3 fallback. A secret last written through v4 carries a local random version, and a
+	// secret whose data is unchanged is not rewritten, so the version annotation can never
+	// match the server's v3 ETag. Without the ETag remembered in memory, every fallback resync
+	// downloads everything, which matters most when the poll service is down for everyone. ---
+
+	It("downloads once and then gets not-modified across consecutive v3 fallbacks", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		adopted := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, adopted)).To(Succeed())
+
+		stub.pollUnavailable = true
+		for resync := 0; resync < 4; resync++ {
+			Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		}
+
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)), "only the first fallback may download in full")
+		Expect(atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(3)), "later fallbacks must send the remembered v3 ETag")
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.ResourceVersion).To(Equal(adopted.ResourceVersion), "an unchanged managed secret must not be rewritten")
+	})
+
+	It("downloads in full on v3 when the managed secret changed since its ETag was remembered", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		// The poll and the v4 download are both down, so only v3 can sync.
+		stub.pollUnavailable = true
+		stub.v4DownloadStatus = http.StatusServiceUnavailable
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)))
+
+		// Someone puts other data into the managed secret. The remembered ETag describes
+		// the secret as it was, so sending it would get a 304 and leave the edit in place.
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		managed.Data["HELLO"] = []byte("tampered")
+		Expect(k8sClient.Update(ctx, managed)).To(Succeed())
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(2)), "a changed managed secret must be downloaded for in full")
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 	})
 
 	// --- A poll "current" says the config has not changed since the etag was issued. It says
@@ -448,7 +498,7 @@ var _ = Describe("Poll-first reconcile", func() {
 		}
 
 		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(3)), "three downloads without a poll etag must stop the fourth resync trying v4")
-		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(4)), "every resync must still sync through v3")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)+atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(4)), "every resync must still sync through v3")
 		st, ok := rec.PollStates.get(pollKey(dsecret))
 		Expect(ok).To(BeTrue())
 		Expect(st.stickyUntil.IsZero()).To(BeFalse(), "three downloads without a poll etag must go sticky")
