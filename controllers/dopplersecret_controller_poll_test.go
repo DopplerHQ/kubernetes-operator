@@ -105,11 +105,16 @@ func (c *secretWriteCountingClient) Update(ctx context.Context, obj client.Objec
 	return c.Client.Update(ctx, obj, opts...)
 }
 
-// mustIdentityHash returns the identity hash stored in poll state for a UID.
-func mustIdentityHash(rec *DopplerSecretReconciler, uid types.UID) string {
-	st, ok := rec.PollStates.get(uid)
+// pollKey is the name poll state is kept under for a DopplerSecret.
+func pollKey(dsecret secretsv1alpha1.DopplerSecret) types.NamespacedName {
+	return types.NamespacedName{Namespace: dsecret.Namespace, Name: dsecret.Name}
+}
+
+// storedIdentity returns the identity poll state holds for a DopplerSecret.
+func storedIdentity(rec *DopplerSecretReconciler, dsecret secretsv1alpha1.DopplerSecret) pollIdentity {
+	st, ok := rec.PollStates.get(pollKey(dsecret))
 	Expect(ok).To(BeTrue(), "poll state should exist")
-	return st.identityHash
+	return pollIdentity{key: pollKey(dsecret), uid: dsecret.UID, identityHash: st.identityHash, generation: dsecret.Generation}
 }
 
 var _ = Describe("Poll-first reconcile", func() {
@@ -248,6 +253,50 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
 	})
 
+	// --- The operator sets no finalizer, so a deleted DopplerSecret is seen as NotFound, with
+	// no UID to go by. Poll state is kept under the namespace and name so that reconcile can
+	// drop it, and a recreated object of the same name never inherits the old one's state. ---
+
+	It("drops poll state when the DopplerSecret is deleted without a finalizer", func() {
+		GinkgoT().Setenv("POD_NAMESPACE", ns)
+		request := ctrl.Request{NamespacedName: types.NamespacedName{Name: dopplerSecName, Namespace: ns}}
+		_, err := rec.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.PollStates.m).To(HaveLen(1))
+
+		Expect(k8sClient.Delete(ctx, &dsecret)).To(Succeed())
+		_, err = rec.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(rec.PollStates.m).To(BeEmpty(), "a deleted DopplerSecret must not leave poll state behind")
+	})
+
+	It("starts over when the DopplerSecret is deleted and recreated between resyncs", func() {
+		GinkgoT().Setenv("POD_NAMESPACE", ns)
+		request := ctrl.Request{NamespacedName: types.NamespacedName{Name: dopplerSecName, Namespace: ns}}
+		_, err := rec.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.PollStates.m).To(HaveLen(1))
+
+		Expect(k8sClient.Delete(ctx, &dsecret)).To(Succeed())
+		recreated := secretsv1alpha1.DopplerSecret{
+			ObjectMeta: metav1.ObjectMeta{Name: dopplerSecName, Namespace: ns},
+			Spec:       dsecret.Spec,
+		}
+		Expect(k8sClient.Create(ctx, &recreated)).To(Succeed())
+		Expect(recreated.UID).ToNot(Equal(dsecret.UID))
+
+		stub.pollStatus = "current"
+		pollsBefore := atomic.LoadInt32(&stub.pollRequests)
+		downloadsBefore := atomic.LoadInt32(&stub.v4Downloads)
+		_, err = rec.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(pollsBefore), "a recreated DopplerSecret must not poll with the old object's etag")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(downloadsBefore+1), "a recreated DopplerSecret must download")
+		Expect(rec.PollStates.m).To(HaveLen(1), "the old object's poll state must be dropped")
+	})
+
 	// --- A v4 download whose data matches the managed secret must not rewrite it. A rewrite
 	// would only move the last-updated annotation, on every operator restart and every time
 	// the poll etag expires. ---
@@ -262,7 +311,7 @@ var _ = Describe("Poll-first reconcile", func() {
 
 		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
 		Expect(atomic.LoadInt32(&counting.secretWrites)).To(BeZero(), "an unchanged managed secret must not be rewritten")
-		_, pollEligible := restarted.PollStates.shouldPoll(dsecret.UID, mustIdentityHash(restarted, dsecret.UID), dsecret.Generation)
+		_, pollEligible := restarted.PollStates.shouldPoll(storedIdentity(restarted, dsecret))
 		Expect(pollEligible).To(BeTrue(), "the download must still leave the resource eligible to poll")
 	})
 
@@ -277,7 +326,7 @@ var _ = Describe("Poll-first reconcile", func() {
 
 		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
 		Expect(atomic.LoadInt32(&counting.secretWrites)).To(BeZero(), "an unchanged managed secret must not be rewritten")
-		etag, pollEligible := rec.PollStates.shouldPoll(dsecret.UID, mustIdentityHash(rec, dsecret.UID), dsecret.Generation)
+		etag, pollEligible := rec.PollStates.shouldPoll(storedIdentity(rec, dsecret))
 		Expect(pollEligible).To(BeTrue())
 		Expect(etag).To(Equal("poll-etag-2"), "the next poll must use the etag from the latest download")
 	})
@@ -294,7 +343,7 @@ var _ = Describe("Poll-first reconcile", func() {
 
 		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(3)), "three downloads without a poll etag must stop the fourth resync trying v4")
 		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(4)), "every resync must still sync through v3")
-		st, ok := rec.PollStates.get(dsecret.UID)
+		st, ok := rec.PollStates.get(pollKey(dsecret))
 		Expect(ok).To(BeTrue())
 		Expect(st.stickyUntil.IsZero()).To(BeFalse(), "three downloads without a poll etag must go sticky")
 
@@ -385,7 +434,7 @@ var _ = Describe("Poll-first reconcile", func() {
 
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
 		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(1)), "adoption should perform exactly one v4 download")
-		_, pollEligible := rec.PollStates.shouldPoll(dsecret.UID, mustIdentityHash(rec, dsecret.UID), dsecret.Generation)
+		_, pollEligible := rec.PollStates.shouldPoll(storedIdentity(rec, dsecret))
 		Expect(pollEligible).To(BeTrue(), "adoption must leave the resource eligible to poll")
 
 		managed := &corev1.Secret{}
@@ -524,10 +573,10 @@ var _ = Describe("Poll-first reconcile", func() {
 
 		// A single 404 records a non-sticky failure: the resource must NOT be sticky and must
 		// still be eligible to re-attempt v4 adoption next cycle.
-		st, ok := rec.PollStates.get(dsecret.UID)
+		st, ok := rec.PollStates.get(pollKey(dsecret))
 		Expect(ok).To(BeTrue(), "a state entry should exist after a 404 failure")
 		Expect(st.stickyUntil.IsZero()).To(BeTrue(), "a single 404 must NOT flip the resource to sticky v3-only mode")
-		Expect(rec.PollStates.shouldAttemptAdoption(dsecret.UID, st.identityHash, dsecret.Generation)).To(BeTrue(), "404 must leave the resource eligible to retry v4")
+		Expect(rec.PollStates.shouldAttemptAdoption(storedIdentity(rec, dsecret))).To(BeTrue(), "404 must leave the resource eligible to retry v4")
 	})
 
 	It("enters v3-only sticky mode when v4 adoption gets a 501 (no v4 route)", func() {
@@ -541,10 +590,10 @@ var _ = Describe("Poll-first reconcile", func() {
 
 		// A 501 records unsupported: the resource must immediately be sticky (v3-only) and
 		// must NOT re-attempt v4 adoption while sticky.
-		st, ok := rec.PollStates.get(dsecret.UID)
+		st, ok := rec.PollStates.get(pollKey(dsecret))
 		Expect(ok).To(BeTrue(), "a state entry should exist after a 501")
 		Expect(st.stickyUntil.IsZero()).To(BeFalse(), "a 501 must flip the resource to sticky v3-only mode")
-		Expect(rec.PollStates.shouldAttemptAdoption(dsecret.UID, st.identityHash, dsecret.Generation)).To(BeFalse(), "501 must exclude the resource from v4 while sticky")
+		Expect(rec.PollStates.shouldAttemptAdoption(storedIdentity(rec, dsecret))).To(BeFalse(), "501 must exclude the resource from v4 while sticky")
 	})
 })
 

@@ -57,7 +57,8 @@ type DopplerSecretReconciler struct {
 	// cache that never syncs is logged once.
 	deploymentCacheState deploymentCacheState
 
-	// PollStates holds in-memory poll-first reconcile state keyed by DopplerSecret UID.
+	// PollStates holds in-memory poll-first reconcile state keyed by DopplerSecret
+	// namespace and name.
 	// SetupWithManager creates it. UpdateSecret creates it lazily for callers that skip
 	// SetupWithManager, which is only safe from a single goroutine.
 	PollStates *pollStates
@@ -95,6 +96,9 @@ func (r *DopplerSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		if errors.IsNotFound(err) {
 			log.Info("[-] dopplersecret not found, nothing to do")
+			// The operator sets no finalizer, so this is how it sees a delete. Drop the poll
+			// state kept under the name. evict is a no-op on a nil receiver.
+			r.PollStates.evict(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Unable to fetch dopplersecret")
@@ -139,9 +143,8 @@ func (r *DopplerSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if dopplerSecret.GetDeletionTimestamp() != nil {
 		log.Info("dopplersecret has been deleted, nothing to do")
-		// Drop any in-memory poll state for this resource so a later UID reuse can't
-		// inherit stale state. reset is a no-op on a nil receiver.
-		r.PollStates.reset(dopplerSecret.GetUID())
+		// Something else's finalizer is holding the object. Drop its poll state now.
+		r.PollStates.evict(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 

@@ -398,7 +398,6 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	if r.PollStates == nil {
 		r.PollStates = newPollStates()
 	}
-	uid := dopplerSecret.GetUID()
 	// Fold the referenced token Secret's ResourceVersion into the identity hash so that an
 	// in-place credential rotation (same Secret name/namespace, new value) invalidates the
 	// stored poll etag instead of silently trusting an old etag against a new credential.
@@ -409,10 +408,14 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	// silently binding a stale poll etag to the wrong identity. Pure spec-identity OIDC has no
 	// token Secret; the identity string in the hash already covers that case, so an empty
 	// ResourceVersion is fine there.
-	identityHash := computeIdentityHash(dopplerSecret, currentProcessorsVersion, tokenSecretResourceVersion)
-	generation := dopplerSecret.GetGeneration()
+	pollID := pollIdentity{
+		key:          types.NamespacedName{Namespace: dopplerSecret.Namespace, Name: dopplerSecret.Name},
+		uid:          dopplerSecret.GetUID(),
+		identityHash: computeIdentityHash(dopplerSecret, currentProcessorsVersion, tokenSecretResourceVersion),
+		generation:   dopplerSecret.GetGeneration(),
+	}
 
-	if handled, pollErr := r.reconcilePollFirst(ctx, log, *apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation); handled {
+	if handled, pollErr := r.reconcilePollFirst(ctx, log, *apiContext, dopplerSecret, existingKubeSecret, changes, pollID); handled {
 		return pollErr
 	}
 
@@ -528,11 +531,11 @@ func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[s
 // or by writing the managed secret from a v4 download); handled=false means the caller must
 // fall through to the existing v3 flow. Any v4 failure results in handled=false so reconcile
 // never breaks while v3 still works.
-func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, uid types.UID, identityHash string, generation int64) (bool, error) {
+func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
 	// If the managed secret is missing we can't skip a write on "current", so the poll
 	// path is only eligible when the managed secret already exists.
 	if existingKubeSecret != nil {
-		if etag, ok := r.PollStates.shouldPoll(uid, identityHash, generation); ok {
+		if etag, ok := r.PollStates.shouldPoll(id); ok {
 			if len(changes) > 0 {
 				// The managed secret no longer matches the spec (changes is computed by
 				// UpdateSecret), so a poll "current" must not serve it as it is. Heal it with a
@@ -540,17 +543,17 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 				// version annotation when the data is identical, so the metadata is rewritten
 				// without reloading deployments.
 				log.Info("[/] Managed secret has drifted from the spec, downloading via v4 instead of polling", "changes", changes)
-				return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation)
+				return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id)
 			}
-			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation, etag)
+			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id, etag)
 		}
 	}
 
 	// Attempt v4 adoption when eligible: no state yet, or a state that has never produced a
 	// usable etag, still supports v4, and is past any sticky back-off. This retries transient
 	// first-adoption failures instead of permanently locking the resource onto v3.
-	if r.PollStates.shouldAttemptAdoption(uid, identityHash, generation) {
-		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation)
+	if r.PollStates.shouldAttemptAdoption(id) {
+		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id)
 	}
 
 	// State exists but neither poll nor adoption is eligible (empty etag while sticky, or
@@ -568,13 +571,13 @@ var errV4NoPollETag = stderrors.New("the response had no X-Poll-ETag header")
 // and reports the cycle as not handled so the caller falls back to v3. Without the reason in
 // the log, a 401, a timeout and a malformed payload all look the same. The poll etag is never
 // passed in, and the errors from pkg/api never contain it, so it cannot reach the log.
-func (r *DopplerSecretReconciler) v4Failed(log logr.Logger, uid types.UID, identityHash string, generation int64, message string, err error) (bool, error) {
+func (r *DopplerSecretReconciler) v4Failed(log logr.Logger, id pollIdentity, message string, err error) (bool, error) {
 	reason := "unknown"
 	if err != nil {
 		reason = err.Error()
 	}
 	log.Info("[-] "+message+", falling back to v3 for this cycle", "error", reason)
-	if nowSticky := r.PollStates.recordFailure(uid, identityHash, generation); nowSticky {
+	if nowSticky := r.PollStates.recordFailure(id); nowSticky {
 		log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
 	}
 	return false, nil
@@ -583,10 +586,10 @@ func (r *DopplerSecretReconciler) v4Failed(log logr.Logger, uid types.UID, ident
 // reconcilePoll consults the v4 poll endpoint for an existing, eligible resource. The etag
 // is supplied by the caller (copied out of poll state under the mutex by shouldPoll) so this
 // function never dereferences the shared *pollState.
-func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, uid types.UID, identityHash string, generation int64, etag string) (bool, error) {
+func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity, etag string) (bool, error) {
 	pollResult, err := api.PollSecretsChange(apiContext, etag)
 	if err != nil || pollResult == api.PollUnavailable {
-		return r.v4Failed(log, uid, identityHash, generation, "Poll unavailable", err)
+		return r.v4Failed(log, id, "Poll unavailable", err)
 	}
 
 	if pollResult == api.PollCurrent {
@@ -594,12 +597,12 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 		// A "current" result is a healthy poll: clear the consecutive-failure count so
 		// "3 consecutive failures" actually requires consecutiveness rather than
 		// accumulating indefinitely across intervening successes.
-		r.PollStates.recordPollCurrent(uid)
+		r.PollStates.recordPollCurrent(id)
 		return true, nil
 	}
 
 	// PollChanged: download via v4 and apply.
-	return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation)
+	return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id)
 }
 
 // downloadV4AndApply downloads secrets via v4 and writes the managed secret using the exact
@@ -609,21 +612,21 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 // (config not found) or any other error it records a NON-sticky failure and returns
 // handled=false so the resource retries v4 next cycle rather than being pinned to v3. In all
 // non-success cases the caller falls through to v3 for this cycle.
-func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, uid types.UID, identityHash string, generation int64) (bool, error) {
+func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
 	v4Result, apiErr := api.GetSecretsV4(apiContext, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
-		return r.v4Failed(log, uid, identityHash, generation, "v4 download failed", apiErr)
+		return r.v4Failed(log, id, "v4 download failed", apiErr)
 	}
 	if !v4Result.APISupported {
 		log.Info("[-] Server has no v4 support (501), entering v3-only sticky mode")
-		r.PollStates.recordUnsupported(uid, identityHash, generation)
+		r.PollStates.recordUnsupported(id)
 		return false, nil
 	}
 	if v4Result.ConfigNotFound {
 		// 404: this config was not found (transient — deleted/recreated, not-yet-created, or
 		// genuinely missing). The server still supports v4, so treat it as a per-cycle
 		// failure (non-sticky) and fall through to v3; v4 is retried next cycle.
-		return r.v4Failed(log, uid, identityHash, generation, "v4 config not found", errV4ConfigNotFound)
+		return r.v4Failed(log, id, "v4 config not found", errV4ConfigNotFound)
 	}
 
 	secretsResult := v4Result.SecretsResult
@@ -631,7 +634,7 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 		// The server leaves out X-Poll-ETag when it cannot store one, so the next resync
 		// would have nothing to poll against and would download again. Counting this as a
 		// failure lets three in a row back off to v3 like any other v4 failure.
-		return r.v4Failed(log, uid, identityHash, generation, "v4 download returned no poll etag", errV4NoPollETag)
+		return r.v4Failed(log, id, "v4 download returned no poll etag", errV4NoPollETag)
 	}
 
 	// The v4 download endpoint leaves SecretsResult.ETag empty (only PollETag is populated,
@@ -642,7 +645,7 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	// unchanged or mint a fresh one. See computeV4VersionAnnotation.
 	newData, dataErr := managedSecretData(dopplerSecret, *secretsResult)
 	if dataErr != nil {
-		return r.v4Failed(log, uid, identityHash, generation, "Failed to build Kubernetes secret data from v4 download", dataErr)
+		return r.v4Failed(log, id, "Failed to build Kubernetes secret data from v4 download", dataErr)
 	}
 	version := computeV4VersionAnnotation(existingKubeSecret, newData)
 
@@ -652,7 +655,7 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	// expires. A managed secret that has drifted from the spec is still rewritten.
 	if existingKubeSecret != nil && len(changes) == 0 && version == existingKubeSecret.Annotations[kubeSecretVersionAnnotation] {
 		log.Info("[-] Secrets downloaded via v4 match the managed secret, skipping write")
-		r.PollStates.recordSuccess(uid, secretsResult.PollETag, identityHash, generation)
+		r.PollStates.recordSuccess(id, secretsResult.PollETag)
 		return true, nil
 	}
 	secretsResult.ETag = version
@@ -668,6 +671,6 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 		return true, writeErr
 	}
 
-	r.PollStates.recordSuccess(uid, secretsResult.PollETag, identityHash, generation)
+	r.PollStates.recordSuccess(id, secretsResult.PollETag)
 	return true, nil
 }

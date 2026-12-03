@@ -20,6 +20,13 @@ const (
 	testEtag = "etag-1"
 )
 
+var testKey = types.NamespacedName{Namespace: "ns", Name: "dopplersecret"}
+
+// testIdentity is the identity of the test DopplerSecret at an identity hash and generation.
+func testIdentity(identityHash string, generation int64) pollIdentity {
+	return pollIdentity{key: testKey, uid: testUID, identityHash: identityHash, generation: generation}
+}
+
 // newTestPollStates builds a pollStates with a deterministic clock and zero jitter so
 // sticky expiry is exactly now+stickyBaseDuration.
 func newTestPollStates(now *time.Time) *pollStates {
@@ -33,10 +40,10 @@ func TestPollStateFirstReconcileNoState(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	if _, ok := ps.get(testUID); ok {
-		t.Fatalf("expected no state for fresh UID")
+	if _, ok := ps.get(testKey); ok {
+		t.Fatalf("expected no state for a DopplerSecret never seen")
 	}
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); ok {
 		t.Fatalf("expected shouldPoll=false when no state exists")
 	}
 }
@@ -45,9 +52,9 @@ func TestPollStateRecordSuccessEnablesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
 
-	st, ok := ps.get(testUID)
+	st, ok := ps.get(testKey)
 	if !ok {
 		t.Fatalf("expected state to exist after recordSuccess")
 	}
@@ -58,7 +65,7 @@ func TestPollStateRecordSuccessEnablesPoll(t *testing.T) {
 		t.Fatalf("expected failures=0, got %d", st.failures)
 	}
 
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); !ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); !ok {
 		t.Fatalf("expected shouldPoll=true after a clean success")
 	}
 }
@@ -67,12 +74,12 @@ func TestPollStateChangedUpdatesEtagResetsFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
+	ps.recordFailure(testIdentity(testHash, 1))
 	// "changed" branch re-records success with a fresh etag.
-	ps.recordSuccess(testUID, "etag-2", testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), "etag-2")
 
-	st, _ := ps.get(testUID)
+	st, _ := ps.get(testKey)
 	if st.etag != "etag-2" {
 		t.Fatalf("expected etag updated to etag-2, got %q", st.etag)
 	}
@@ -84,20 +91,20 @@ func TestPollStateChangedUpdatesEtagResetsFailures(t *testing.T) {
 func TestPollStateFailuresAccumulateAndGoStickyAtThree(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
 
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("did not expect sticky after 1 failure")
 	}
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("did not expect sticky after 2 failures")
 	}
-	sticky := ps.recordFailure(testUID, testHash, 1)
+	sticky := ps.recordFailure(testIdentity(testHash, 1))
 	if !sticky {
 		t.Fatalf("expected sticky after 3 failures")
 	}
 
-	st, _ := ps.get(testUID)
+	st, _ := ps.get(testKey)
 	if st.failures != 3 {
 		t.Fatalf("expected failures=3, got %d", st.failures)
 	}
@@ -106,7 +113,7 @@ func TestPollStateFailuresAccumulateAndGoStickyAtThree(t *testing.T) {
 		t.Fatalf("expected stickyUntil=%v, got %v", wantExpiry, st.stickyUntil)
 	}
 	// While sticky, polling must be suppressed.
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); ok {
 		t.Fatalf("expected shouldPoll=false while sticky")
 	}
 }
@@ -114,20 +121,20 @@ func TestPollStateFailuresAccumulateAndGoStickyAtThree(t *testing.T) {
 func TestPollStateStickyExpiryResumesPolling(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
 
 	// Just before expiry: still sticky.
 	now = now.Add(stickyBaseDuration - time.Second)
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); ok {
 		t.Fatalf("expected still sticky just before expiry")
 	}
 
 	// After expiry: polling resumes (etag is still present, identity+gen still match).
 	now = now.Add(2 * time.Second)
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); !ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); !ok {
 		t.Fatalf("expected polling to resume after sticky expiry")
 	}
 }
@@ -135,9 +142,9 @@ func TestPollStateStickyExpiryResumesPolling(t *testing.T) {
 func TestPollStateIdentityChangeBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
 
-	if _, ok := ps.shouldPoll(testUID, "different-hash", 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity("different-hash", 1)); ok {
 		t.Fatalf("expected shouldPoll=false when identity hash changes")
 	}
 }
@@ -145,9 +152,9 @@ func TestPollStateIdentityChangeBypassesPoll(t *testing.T) {
 func TestPollStateGenerationChangeBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
 
-	if _, ok := ps.shouldPoll(testUID, testHash, 2); ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 2)); ok {
 		t.Fatalf("expected shouldPoll=false when generation changes")
 	}
 }
@@ -155,9 +162,9 @@ func TestPollStateGenerationChangeBypassesPoll(t *testing.T) {
 func TestPollStateEmptyEtagBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, "", testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), "")
 
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); ok {
 		t.Fatalf("expected shouldPoll=false when etag is empty")
 	}
 }
@@ -165,42 +172,66 @@ func TestPollStateEmptyEtagBypassesPoll(t *testing.T) {
 func TestPollStateUIDRecreateGetsFreshState(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
 
-	// A recreate is a brand-new UID; the map naturally has no entry for it.
-	newUID := types.UID("uid-2")
-	if _, ok := ps.get(newUID); ok {
-		t.Fatalf("expected no state for recreated (new) UID")
+	// A recreate keeps the namespace and name and gets a new UID. The old object's state
+	// must not carry over, and must not stay behind either.
+	recreated := testIdentity(testHash, 1)
+	recreated.uid = types.UID("uid-2")
+	if _, ok := ps.shouldPoll(recreated); ok {
+		t.Fatalf("expected shouldPoll=false for a recreated DopplerSecret")
 	}
-	if _, ok := ps.shouldPoll(newUID, testHash, 1); ok {
-		t.Fatalf("expected shouldPoll=false for recreated UID")
+	if !ps.shouldAttemptAdoption(recreated) {
+		t.Fatalf("expected a recreated DopplerSecret to take the adoption path")
+	}
+	if _, ok := ps.get(testKey); ok {
+		t.Fatalf("expected the old object's state to be dropped")
 	}
 }
 
-func TestPollStateReset(t *testing.T) {
+// A failure recorded for a recreated object must start from a clean slate, not add to the
+// old object's count.
+func TestPollStateUIDRecreateResetsFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
-	ps.reset(testUID)
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
 
-	if _, ok := ps.get(testUID); ok {
-		t.Fatalf("expected state removed after reset")
+	recreated := testIdentity(testHash, 1)
+	recreated.uid = types.UID("uid-2")
+	if sticky := ps.recordFailure(recreated); sticky {
+		t.Fatalf("did not expect the old object's failures to count against the recreated one")
+	}
+	st, _ := ps.get(testKey)
+	if st.uid != recreated.uid || st.failures != 1 {
+		t.Fatalf("expected state rebound to the recreated object with failures=1, got %+v", st)
 	}
 }
 
-func TestPollStateResetNilReceiverIsNoOp(t *testing.T) {
+func TestPollStateEvict(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
+	ps.evict(testKey)
+
+	if _, ok := ps.get(testKey); ok {
+		t.Fatalf("expected state removed after evict")
+	}
+}
+
+func TestPollStateEvictNilReceiverIsNoOp(t *testing.T) {
 	var ps *pollStates
 	// Must not panic on a nil receiver so Reconcile callers need not nil-check.
-	ps.reset(testUID)
+	ps.evict(testKey)
 }
 
 func TestPollStateUnsupportedGoesStickyImmediately(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordUnsupported(testUID, testHash, 1)
+	ps.recordUnsupported(testIdentity(testHash, 1))
 
-	st, ok := ps.get(testUID)
+	st, ok := ps.get(testKey)
 	if !ok {
 		t.Fatalf("expected state to exist after recordUnsupported")
 	}
@@ -209,7 +240,7 @@ func TestPollStateUnsupportedGoesStickyImmediately(t *testing.T) {
 		t.Fatalf("expected immediate sticky until %v, got %v", wantExpiry, st.stickyUntil)
 	}
 	// Even with matching identity/gen, a sticky state must not poll.
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); ok {
 		t.Fatalf("expected shouldPoll=false when sticky after 404/501")
 	}
 }
@@ -224,36 +255,36 @@ func TestPollStateUnsupportedSelfHealsAfterStickyExpiry(t *testing.T) {
 	ps := newTestPollStates(&now)
 
 	// 404/501 -> sticky.
-	ps.recordUnsupported(testUID, testHash, 1)
-	if ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	ps.recordUnsupported(testIdentity(testHash, 1))
+	if ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption NOT eligible immediately after 404/501")
 	}
 
 	// Just before expiry: still sticky.
 	now = now.Add(stickyBaseDuration - time.Second)
-	if ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption NOT eligible just before sticky expiry")
 	}
 
 	// Expiry: adoption re-probe runs.
 	now = now.Add(2 * time.Second)
-	if !ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if !ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption eligible again after sticky expiry (self-heal re-probe)")
 	}
 
 	// Another 404/501 re-enters sticky, exactly as before.
-	ps.recordUnsupported(testUID, testHash, 1)
-	if ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	ps.recordUnsupported(testIdentity(testHash, 1))
+	if ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption NOT eligible again immediately after a second 404/501")
 	}
 
 	// Expire again, then a clean success on the re-probe resumes the v4 path.
 	now = now.Add(stickyBaseDuration + time.Second)
-	if !ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if !ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption eligible after second sticky expiry")
 	}
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); !ok {
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); !ok {
 		t.Fatalf("expected v4 poll path to resume after a success on the re-probe")
 	}
 }
@@ -263,12 +294,12 @@ func TestPollStateJitterWithinBounds(t *testing.T) {
 	ps := newPollStates() // real jitterFn
 	ps.nowFn = fixedClock(&now)
 
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
 
-	st, _ := ps.get(testUID)
+	st, _ := ps.get(testKey)
 	minExpiry := now.Add(stickyBaseDuration - stickyJitter)
 	maxExpiry := now.Add(stickyBaseDuration + stickyJitter)
 	if st.stickyUntil.Before(minExpiry) || st.stickyUntil.After(maxExpiry) {
@@ -282,7 +313,7 @@ func TestPollStateAdoptionEligibleWhenNoState(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	if !ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if !ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption eligible when no state exists")
 	}
 }
@@ -292,15 +323,15 @@ func TestPollStateAdoptionRetriedAfterSingleFailure(t *testing.T) {
 	ps := newTestPollStates(&now)
 
 	// First adoption attempt fails: creates state with failures=1, etag="".
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("did not expect sticky after 1 adoption failure")
 	}
-	st, _ := ps.get(testUID)
+	st, _ := ps.get(testKey)
 	if st.failures != 1 || st.etag != "" {
 		t.Fatalf("expected failures=1 etag=\"\" after first adoption failure, got %+v", st)
 	}
 	// The very next reconcile cycle must retry adoption, not give up.
-	if !ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if !ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption to be retried on the next cycle after a single failure")
 	}
 }
@@ -309,13 +340,13 @@ func TestPollStateAdoptionBlockedWhileStickyAfterThreeFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
-	if sticky := ps.recordFailure(testUID, testHash, 1); !sticky {
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); !sticky {
 		t.Fatalf("expected sticky after 3 adoption failures")
 	}
 	// Sticky engaged: adoption must not be attempted while inside the sticky window.
-	if ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption NOT eligible while sticky")
 	}
 }
@@ -324,18 +355,18 @@ func TestPollStateAdoptionEligibleAgainAfterStickyExpiry(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
-	ps.recordFailure(testUID, testHash, 1)
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
+	ps.recordFailure(testIdentity(testHash, 1))
 
 	// Just before expiry: still sticky, no adoption.
 	now = now.Add(stickyBaseDuration - time.Second)
-	if ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption NOT eligible just before sticky expiry")
 	}
 	// After expiry: adoption is re-probed.
 	now = now.Add(2 * time.Second)
-	if !ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if !ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption eligible again after sticky expiry")
 	}
 }
@@ -346,11 +377,11 @@ func TestPollStateAdoptionNotEligibleAfterSuccess(t *testing.T) {
 
 	// A success clears failures and stores an etag; ongoing change detection now flows
 	// through shouldPoll, so adoption must no longer be attempted.
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
-	if ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
+	if ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption NOT eligible after a successful adoption (etag present)")
 	}
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); !ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); !ok {
 		t.Fatalf("expected shouldPoll=true after a clean success")
 	}
 }
@@ -364,10 +395,10 @@ func TestPollStateAdoptionEligibleWhenUnsupportedAfterStickyExpiry(t *testing.T)
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordUnsupported(testUID, testHash, 1)
+	ps.recordUnsupported(testIdentity(testHash, 1))
 
 	now = now.Add(stickyBaseDuration + time.Second)
-	if !ps.shouldAttemptAdoption(testUID, testHash, 1) {
+	if !ps.shouldAttemptAdoption(testIdentity(testHash, 1)) {
 		t.Fatalf("expected adoption eligible again after sticky expiry, even after a 404/501 (self-heal re-probe)")
 	}
 }
@@ -415,17 +446,17 @@ func TestPollStateTokenRotationBypassesPoll(t *testing.T) {
 		},
 	}
 	hashBefore := computeIdentityHash(dopplerSecret, "procs-1", "rv-1")
-	ps.recordSuccess(testUID, testEtag, hashBefore, 1)
+	ps.recordSuccess(testIdentity(hashBefore, 1), testEtag)
 
 	// Same success is poll-eligible with the original identity hash...
-	if _, ok := ps.shouldPoll(testUID, hashBefore, 1); !ok {
+	if _, ok := ps.shouldPoll(testIdentity(hashBefore, 1)); !ok {
 		t.Fatalf("expected shouldPoll=true before credential rotation")
 	}
 
 	// ...but after an in-place credential rotation (new ResourceVersion) the hash differs
 	// and shouldPoll rejects, forcing a fresh fetch rather than trusting the stale etag.
 	hashAfter := computeIdentityHash(dopplerSecret, "procs-1", "rv-2")
-	if _, ok := ps.shouldPoll(testUID, hashAfter, 1); ok {
+	if _, ok := ps.shouldPoll(testIdentity(hashAfter, 1)); ok {
 		t.Fatalf("expected shouldPoll=false after token-secret ResourceVersion change")
 	}
 }
@@ -447,14 +478,14 @@ func TestPollStateRecordFailureAfterIdentityChangeEngagesStickyAfterThreeFailure
 	ps := newTestPollStates(&now)
 
 	// Prior success under the OLD identity (e.g. before a credential rotation).
-	ps.recordSuccess(testUID, testEtag, "old-identity-hash", 1)
+	ps.recordSuccess(testIdentity("old-identity-hash", 1), testEtag)
 
 	newIdentity := "new-identity-hash"
-	sticky := ps.recordFailure(testUID, newIdentity, 2)
+	sticky := ps.recordFailure(testIdentity(newIdentity, 2))
 	if sticky {
 		t.Fatalf("did not expect sticky after 1 failure under the new identity")
 	}
-	st, _ := ps.get(testUID)
+	st, _ := ps.get(testKey)
 	if st.identityHash != newIdentity || st.generation != 2 {
 		t.Fatalf("expected state rebound to the new identity/generation immediately, got %+v", st)
 	}
@@ -465,20 +496,20 @@ func TestPollStateRecordFailureAfterIdentityChangeEngagesStickyAfterThreeFailure
 		t.Fatalf("expected etag cleared on identity reset, got %q", st.etag)
 	}
 
-	sticky = ps.recordFailure(testUID, newIdentity, 2)
+	sticky = ps.recordFailure(testIdentity(newIdentity, 2))
 	if sticky {
 		t.Fatalf("did not expect sticky after 2 consecutive failures under the new identity")
 	}
-	sticky = ps.recordFailure(testUID, newIdentity, 2)
+	sticky = ps.recordFailure(testIdentity(newIdentity, 2))
 	if !sticky {
 		t.Fatalf("expected sticky after 3 consecutive failures under the new identity")
 	}
 
-	st, _ = ps.get(testUID)
+	st, _ = ps.get(testKey)
 	if st.failures != 3 {
 		t.Fatalf("expected failures=3, got %d", st.failures)
 	}
-	if _, ok := ps.shouldPoll(testUID, newIdentity, 2); ok {
+	if _, ok := ps.shouldPoll(testIdentity(newIdentity, 2)); ok {
 		t.Fatalf("expected shouldPoll=false once sticky")
 	}
 }
@@ -489,12 +520,12 @@ func TestPollStateRecordUnsupportedAfterIdentityChangeRebindsState(t *testing.T)
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordSuccess(testUID, testEtag, "old-identity-hash", 1)
+	ps.recordSuccess(testIdentity("old-identity-hash", 1), testEtag)
 
 	newIdentity := "new-identity-hash"
-	ps.recordUnsupported(testUID, newIdentity, 2)
+	ps.recordUnsupported(testIdentity(newIdentity, 2))
 
-	st, _ := ps.get(testUID)
+	st, _ := ps.get(testKey)
 	if st.identityHash != newIdentity || st.generation != 2 {
 		t.Fatalf("expected state rebound to the new identity/generation, got %+v", st)
 	}
@@ -511,19 +542,19 @@ func TestPollStateRecordUnsupportedAfterIdentityChangeRebindsState(t *testing.T)
 func TestPollStateRecordPollCurrentClearsFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testUID, testEtag, testHash, 1)
+	ps.recordSuccess(testIdentity(testHash, 1), testEtag)
 
 	// 2 failures, then a "current" poll, then 2 more failures must NOT be sticky: the 3rd
 	// consecutive failure is required, and the intervening "current" reset the streak.
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("did not expect sticky after 1 failure")
 	}
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("did not expect sticky after 2 failures")
 	}
 
-	ps.recordPollCurrent(testUID)
-	st, _ := ps.get(testUID)
+	ps.recordPollCurrent(testIdentity(testHash, 1))
+	st, _ := ps.get(testKey)
 	if st.failures != 0 {
 		t.Fatalf("expected failures reset to 0 after PollCurrent, got %d", st.failures)
 	}
@@ -532,18 +563,18 @@ func TestPollStateRecordPollCurrentClearsFailures(t *testing.T) {
 		t.Fatalf("expected etag/identity/generation preserved by recordPollCurrent, got %+v", st)
 	}
 
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("did not expect sticky after 1 failure post-reset")
 	}
-	if sticky := ps.recordFailure(testUID, testHash, 1); sticky {
+	if sticky := ps.recordFailure(testIdentity(testHash, 1)); sticky {
 		t.Fatalf("expected NOT sticky: only 2 consecutive failures since the last PollCurrent, needs a 3rd")
 	}
 
-	st, _ = ps.get(testUID)
+	st, _ = ps.get(testKey)
 	if st.failures != 2 {
 		t.Fatalf("expected failures=2, got %d", st.failures)
 	}
-	if _, ok := ps.shouldPoll(testUID, testHash, 1); !ok {
+	if _, ok := ps.shouldPoll(testIdentity(testHash, 1)); !ok {
 		t.Fatalf("expected shouldPoll=true: not yet sticky")
 	}
 }
@@ -551,9 +582,9 @@ func TestPollStateRecordPollCurrentClearsFailures(t *testing.T) {
 func TestPollStateRecordPollCurrentNoOpWhenNoState(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	// Must not panic when called for a UID with no state.
-	ps.recordPollCurrent(testUID)
-	if _, ok := ps.get(testUID); ok {
+	// Must not panic when called for a DopplerSecret with no state.
+	ps.recordPollCurrent(testIdentity(testHash, 1))
+	if _, ok := ps.get(testKey); ok {
 		t.Fatalf("expected no state to be created by recordPollCurrent on a missing entry")
 	}
 }

@@ -24,6 +24,7 @@ const (
 // It is never persisted (per spec): a controller restart naturally falls back to the v3
 // adoption path on the next reconcile.
 type pollState struct {
+	uid          types.UID // UID of the DopplerSecret the state was recorded for
 	etag         string
 	identityHash string // hash of: auth ref, project, config, processors hash, format, nameTransformer
 	generation   int64
@@ -31,13 +32,23 @@ type pollState struct {
 	stickyUntil  time.Time // v3-only mode until this instant; zero value = not sticky
 }
 
-// pollStates is a concurrency-safe map of DopplerSecret UID -> pollState. Keying by UID
-// means a resource recreate (which mints a fresh UID) naturally gets an absent entry and
-// therefore takes the v4 adoption path again.
+// pollIdentity names a DopplerSecret and the inputs its poll state is only valid for.
+type pollIdentity struct {
+	key          types.NamespacedName // the DopplerSecret's namespace and name
+	uid          types.UID
+	identityHash string
+	generation   int64
+}
+
+// pollStates is a concurrency-safe map of DopplerSecret namespace/name -> pollState. The
+// operator sets no finalizer, so it sees a deleted DopplerSecret as NotFound with nothing but
+// the name to go by, and the name is what evict takes. Each entry holds the UID it was
+// recorded for: an object recreated under the same name has a new UID, which drops the entry,
+// so it takes the v4 adoption path again.
 // Poll-first reconcile assumes a single writer (leader election enabled); multiple concurrent writers/replicas would only cause redundant polls/downloads, not data corruption, since each write is a full create/update of the managed secret, not a partial merge.
 type pollStates struct {
 	sync.Mutex
-	m map[types.UID]*pollState
+	m map[types.NamespacedName]*pollState
 
 	// nowFn and jitterFn are injectable for deterministic testing of sticky expiry.
 	nowFn    func() time.Time
@@ -47,7 +58,7 @@ type pollStates struct {
 // newPollStates builds a pollStates with the real clock and randomized sticky jitter.
 func newPollStates() *pollStates {
 	return &pollStates{
-		m:        map[types.UID]*pollState{},
+		m:        map[types.NamespacedName]*pollState{},
 		nowFn:    time.Now,
 		jitterFn: defaultStickyJitter,
 	}
@@ -60,11 +71,22 @@ func defaultStickyJitter() time.Duration {
 	return time.Duration(rand.Int63n(int64(2*stickyJitter+1))) - stickyJitter
 }
 
-// get returns the state for a UID, if present.
-func (ps *pollStates) get(uid types.UID) (*pollState, bool) {
+// get returns the state kept under a DopplerSecret's namespace and name, if present.
+func (ps *pollStates) get(key types.NamespacedName) (*pollState, bool) {
 	ps.Lock()
 	defer ps.Unlock()
-	st, ok := ps.m[uid]
+	st, ok := ps.m[key]
+	return st, ok
+}
+
+// current returns the state for the object id names. State left by an earlier object of the
+// same name, which has a different UID, is dropped. Callers must hold the lock.
+func (ps *pollStates) current(id pollIdentity) (*pollState, bool) {
+	st, ok := ps.m[id.key]
+	if ok && st.uid != id.uid {
+		delete(ps.m, id.key)
+		return nil, false
+	}
 	return st, ok
 }
 
@@ -73,14 +95,14 @@ func (ps *pollStates) get(uid types.UID) (*pollState, bool) {
 // exists, identity+generation match, an etag is present, and the resource is not
 // currently sticky. Returning the etag by value (rather than a *pollState pointer) keeps
 // callers from dereferencing shared mutable state outside the mutex.
-func (ps *pollStates) shouldPoll(uid types.UID, identityHash string, generation int64) (etag string, ok bool) {
+func (ps *pollStates) shouldPoll(id pollIdentity) (etag string, ok bool) {
 	ps.Lock()
 	defer ps.Unlock()
-	st, exists := ps.m[uid]
+	st, exists := ps.current(id)
 	if !exists {
 		return "", false
 	}
-	if st.identityHash != identityHash || st.generation != generation {
+	if st.identityHash != id.identityHash || st.generation != id.generation {
 		return "", false
 	}
 	if st.etag == "" {
@@ -101,14 +123,14 @@ func (ps *pollStates) shouldPoll(uid types.UID, identityHash string, generation 
 // as any other repeated failure, and are re-probed once the sticky window expires (a
 // server can gain v4 support after the operator was rolled out, e.g. a feature-flag
 // flip) rather than being permanently excluded. The check runs entirely under the lock.
-func (ps *pollStates) shouldAttemptAdoption(uid types.UID, identityHash string, generation int64) bool {
+func (ps *pollStates) shouldAttemptAdoption(id pollIdentity) bool {
 	ps.Lock()
 	defer ps.Unlock()
-	st, exists := ps.m[uid]
+	st, exists := ps.current(id)
 	if !exists {
 		return true
 	}
-	if st.identityHash != identityHash || st.generation != generation {
+	if st.identityHash != id.identityHash || st.generation != id.generation {
 		// Identity/generation changed: the stored state is stale; adopt afresh.
 		return true
 	}
@@ -126,13 +148,14 @@ func (ps *pollStates) shouldAttemptAdoption(uid types.UID, identityHash string, 
 
 // recordSuccess (re)creates fresh state after a successful v4 adoption or changed-download.
 // It stores the new etag, clears failures, and marks the resource non-sticky.
-func (ps *pollStates) recordSuccess(uid types.UID, etag string, identityHash string, generation int64) {
+func (ps *pollStates) recordSuccess(id pollIdentity, etag string) {
 	ps.Lock()
 	defer ps.Unlock()
-	ps.m[uid] = &pollState{
+	ps.m[id.key] = &pollState{
+		uid:          id.uid,
 		etag:         etag,
-		identityHash: identityHash,
-		generation:   generation,
+		identityHash: id.identityHash,
+		generation:   id.generation,
 		failures:     0,
 	}
 }
@@ -143,10 +166,10 @@ func (ps *pollStates) recordSuccess(uid types.UID, etag string, identityHash str
 // otherwise-healthy poll cycles, so "3 consecutive failures" would not actually require
 // consecutiveness. Creates no new entry: PollCurrent is only ever observed for a resource
 // that already has state (shouldPoll requires it), so a missing entry here is a no-op.
-func (ps *pollStates) recordPollCurrent(uid types.UID) {
+func (ps *pollStates) recordPollCurrent(id pollIdentity) {
 	ps.Lock()
 	defer ps.Unlock()
-	st, ok := ps.m[uid]
+	st, ok := ps.current(id)
 	if !ok {
 		return
 	}
@@ -157,14 +180,15 @@ func (ps *pollStates) recordPollCurrent(uid types.UID) {
 // resetForIdentity resets an existing entry to the given identity/generation with a clean
 // slate (empty etag, zero failures, non-sticky) when the stored identity/generation is
 // stale. Callers must hold the lock. Returns the (possibly newly reset) state.
-func (ps *pollStates) resetForIdentity(uid types.UID, identityHash string, generation int64) *pollState {
-	st, ok := ps.m[uid]
-	if !ok || st.identityHash != identityHash || st.generation != generation {
+func (ps *pollStates) resetForIdentity(id pollIdentity) *pollState {
+	st, ok := ps.current(id)
+	if !ok || st.identityHash != id.identityHash || st.generation != id.generation {
 		st = &pollState{
-			identityHash: identityHash,
-			generation:   generation,
+			uid:          id.uid,
+			identityHash: id.identityHash,
+			generation:   id.generation,
 		}
-		ps.m[uid] = st
+		ps.m[id.key] = st
 	}
 	return st
 }
@@ -177,10 +201,10 @@ func (ps *pollStates) resetForIdentity(uid types.UID, identityHash string, gener
 // entry is otherwise never adopted-over, since adoption reads etag=="" as "never adopted"
 // only for freshly-reset state). When the failure count reaches the threshold, the resource
 // enters sticky (v3-only) mode. It returns whether the resource is now sticky.
-func (ps *pollStates) recordFailure(uid types.UID, identityHash string, generation int64) bool {
+func (ps *pollStates) recordFailure(id pollIdentity) bool {
 	ps.Lock()
 	defer ps.Unlock()
-	st := ps.resetForIdentity(uid, identityHash, generation)
+	st := ps.resetForIdentity(id)
 	st.failures++
 	if st.failures >= stickyFailureThreshold {
 		st.stickyUntil = ps.stickyExpiry()
@@ -195,22 +219,22 @@ func (ps *pollStates) recordFailure(uid types.UID, identityHash string, generati
 // symmetric with every other failure mode: after the sticky window expires,
 // shouldAttemptAdoption re-probes v4 support, so a server that gains v4 support later (or a
 // transient 404/501) self-heals instead of being permanently excluded.
-func (ps *pollStates) recordUnsupported(uid types.UID, identityHash string, generation int64) {
+func (ps *pollStates) recordUnsupported(id pollIdentity) {
 	ps.Lock()
 	defer ps.Unlock()
-	st := ps.resetForIdentity(uid, identityHash, generation)
+	st := ps.resetForIdentity(id)
 	st.stickyUntil = ps.stickyExpiry()
 }
 
-// reset removes any state for a UID. A nil receiver is a no-op so callers never need to
-// nil-check before calling.
-func (ps *pollStates) reset(uid types.UID) {
+// evict removes any state kept under a DopplerSecret's namespace and name. A nil receiver is
+// a no-op so callers never need to nil-check before calling.
+func (ps *pollStates) evict(key types.NamespacedName) {
 	if ps == nil {
 		return
 	}
 	ps.Lock()
 	defer ps.Unlock()
-	delete(ps.m, uid)
+	delete(ps.m, key)
 }
 
 // stickyExpiry computes now + stickyBaseDuration +/- jitter. Callers must hold the lock.
