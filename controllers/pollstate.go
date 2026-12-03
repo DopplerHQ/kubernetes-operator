@@ -231,6 +231,28 @@ func (ps *pollStates) recordSuccess(id pollIdentity, etag string, managedSecret 
 	st.secretRV = managedSecret.ResourceVersion
 }
 
+// recordV4DownloadWithoutETag records a v4 download that was applied but carried no poll
+// etag. The managed Secret goes on record as written or verified, there is no etag to poll
+// with, and the download counts as a failure, so that three in a row go sticky instead of
+// downloading on every resync. It returns whether the resource is now sticky.
+func (ps *pollStates) recordV4DownloadWithoutETag(id pollIdentity, managedSecret *corev1.Secret) bool {
+	ps.Lock()
+	defer ps.Unlock()
+	st := ps.resetForIdentity(id)
+	if !st.holds(managedSecret) {
+		st.v3ETag = ""
+	}
+	st.etag = ""
+	st.secretUID = managedSecret.UID
+	st.secretRV = managedSecret.ResourceVersion
+	st.failures++
+	if st.failures >= stickyFailureThreshold {
+		st.stickyUntil = ps.stickyExpiry()
+		return true
+	}
+	return false
+}
+
 // recordV3Download notes the managed Secret as written or verified by a v3 download, and the
 // ETag that download carried. The failure count and any sticky window are left as they are.
 //

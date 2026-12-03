@@ -636,6 +636,39 @@ func TestPollStateRecordV3DownloadDropsTheEtagForAnotherRevision(t *testing.T) {
 	}
 }
 
+// A v4 download without a poll etag is applied, so its Secret goes on record. It leaves
+// nothing to poll with, and three in a row go sticky.
+func TestPollStateV4DownloadWithoutETagCountsAsAFailure(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+
+	written := testManagedSecret()
+	written.ResourceVersion = "11"
+	if sticky := ps.recordV4DownloadWithoutETag(id, written); sticky {
+		t.Fatalf("did not expect sticky after 1 download without a poll etag")
+	}
+
+	if _, ok := ps.shouldPoll(id); ok {
+		t.Fatalf("expected no poll with no etag")
+	}
+	if !ps.shouldAttemptAdoption(id) {
+		t.Fatalf("expected the next cycle to download through v4")
+	}
+	if !ps.managedSecretVerified(id, written) {
+		t.Fatalf("expected the applied Secret to be on record")
+	}
+
+	ps.recordV4DownloadWithoutETag(id, written)
+	if sticky := ps.recordV4DownloadWithoutETag(id, written); !sticky {
+		t.Fatalf("expected sticky after 3 downloads without a poll etag")
+	}
+	if ps.shouldAttemptAdoption(id) {
+		t.Fatalf("expected no v4 download while sticky")
+	}
+}
+
 // A managed Secret counts as changed only against a record of it. With nothing on record, as
 // after a restart, there is no telling, and the caller keeps trusting the version annotation.
 func TestPollStateManagedSecretChangedNeedsARecord(t *testing.T) {

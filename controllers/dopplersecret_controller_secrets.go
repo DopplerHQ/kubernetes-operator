@@ -638,10 +638,10 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 // same create/update path as the v3 flow, unless the managed secret already holds the same
 // data and matches the spec (changes is empty). On a clean success it records fresh poll state.
 // On 501, which the design reserves as the server's signal to stop using v4, it goes sticky at
-// once and returns handled=false. On a 404 (no such config, or a server without v4), a
-// download without a poll etag, or any other error it counts a failure and returns
-// handled=false, so the resource retries v4 next cycle and goes sticky after three in a row.
-// In all non-success cases the caller falls through to v3 for this cycle.
+// once and returns handled=false. On any error, a 404 (no such config, or a server without
+// v4) included, it counts a failure and returns handled=false, so the caller falls through to
+// v3 for this cycle, the resource retries v4 on the next, and three in a row go sticky. A
+// download without a poll etag is applied like any other and then counted as a failure too.
 func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
 	v4Result, apiErr := api.GetSecretsV4(apiContext, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
@@ -656,12 +656,6 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 		return false, nil
 	}
 	secretsResult := v4Result.SecretsResult
-	if secretsResult.PollETag == "" {
-		// The server leaves out X-Poll-ETag when it cannot store one, so the next resync
-		// would have nothing to poll against and would download again. Counting this as a
-		// failure lets three in a row back off to v3 like any other v4 failure.
-		return r.v4Failed(log, id, "v4 download returned no poll etag", errV4NoPollETag)
-	}
 
 	// The v4 download endpoint leaves SecretsResult.ETag empty (only PollETag is populated,
 	// and PollETag is randomly minted per download and treated elsewhere as a capability
@@ -679,25 +673,35 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	// If the metadata matches the spec as well (changes is empty), a write would move nothing
 	// but the last-updated annotation, on every operator restart and every time the poll etag
 	// expires. A managed secret that has drifted from the spec is still rewritten.
+	managedSecret := existingKubeSecret
 	if existingKubeSecret != nil && len(changes) == 0 && version == existingKubeSecret.Annotations[kubeSecretVersionAnnotation] {
 		log.Info("[-] Secrets downloaded via v4 match the managed secret, skipping write")
-		r.PollStates.recordSuccess(id, secretsResult.PollETag, existingKubeSecret)
+	} else {
+		secretsResult.ETag = version
+		log.Info("[/] Secrets downloaded via v4", "newVersion", secretsResult.ETag)
+		var writeErr error
+		if existingKubeSecret == nil {
+			managedSecret, writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, newData)
+		} else {
+			managedSecret, writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, newData)
+		}
+		if writeErr != nil {
+			return true, writeErr
+		}
+	}
+
+	if secretsResult.PollETag == "" {
+		// The server leaves out X-Poll-ETag when it cannot store one. The secrets it sent are
+		// valid and have been applied, so there is nothing for v3 to fetch this cycle. But the
+		// next resync has no etag to poll with and will download again, so this counts as a
+		// failure, and three in a row back off to v3 like any other v4 failure.
+		log.Info("[-] v4 download returned no poll etag, so the next resync cannot poll", "error", errV4NoPollETag.Error())
+		if nowSticky := r.PollStates.recordV4DownloadWithoutETag(id, managedSecret); nowSticky {
+			log.Info("[-] v4 failures exceeded threshold, entering v3-only sticky mode")
+		}
 		return true, nil
 	}
-	secretsResult.ETag = version
 
-	log.Info("[/] Secrets downloaded via v4", "newVersion", secretsResult.ETag)
-	var writtenKubeSecret *corev1.Secret
-	var writeErr error
-	if existingKubeSecret == nil {
-		writtenKubeSecret, writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, newData)
-	} else {
-		writtenKubeSecret, writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, newData)
-	}
-	if writeErr != nil {
-		return true, writeErr
-	}
-
-	r.PollStates.recordSuccess(id, secretsResult.PollETag, writtenKubeSecret)
+	r.PollStates.recordSuccess(id, secretsResult.PollETag, managedSecret)
 	return true, nil
 }
