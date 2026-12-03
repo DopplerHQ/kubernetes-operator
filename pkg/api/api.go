@@ -167,16 +167,24 @@ func GetSecrets(context APIContext, lastETag string, project string, config stri
 	}
 	eTag := response.HTTPResponse.Header.Get("ETag")
 
+	return secretsFromBody(response.Body, format, eTag)
+}
+
+// secretsFromBody turns the body of a secrets download into a result. With a format set the
+// body is kept whole under DOPPLER_SECRETS_FILE, and otherwise it is parsed as a JSON object
+// of secrets. v3 and v4 share it because the operator compares the data built from one with
+// the data built from the other byte for byte.
+func secretsFromBody(body []byte, format string, eTag string) (*models.SecretsResult, *APIError) {
 	// Format defeats JSON parsing
 	if format != "" {
 		secrets := []models.Secret{{
 			Name:  secretsDownloadFileKey,
-			Value: string(response.Body),
+			Value: string(body),
 		}}
 		return &models.SecretsResult{Modified: true, Secrets: secrets, ETag: eTag}, nil
 	}
 
-	result, modelErr := parseSecrets(response.Body, eTag)
+	result, modelErr := parseSecrets(body, eTag)
 	if modelErr != nil {
 		return nil, &APIError{Err: modelErr, Message: "Unable to parse secrets"}
 	}
@@ -292,25 +300,11 @@ func GetSecretsV4(context APIContext, project string, config string, nameTransfo
 		return nil, &APIError{Err: fmt.Errorf("%d status code; %d bytes", statusCode, len(response.Body)), Message: "Unable to load response", StatusCode: statusCode}
 	}
 
-	pollETag := response.HTTPResponse.Header.Get("X-Poll-ETag")
-
-	// Format defeats JSON parsing
-	if format != "" {
-		secrets := []models.Secret{{
-			Name:  secretsDownloadFileKey,
-			Value: string(response.Body),
-		}}
-		return &GetSecretsV4Result{
-			SecretsResult: &models.SecretsResult{Modified: true, Secrets: secrets, ETag: "", PollETag: pollETag},
-			APISupported:  true,
-		}, nil
+	result, parseErr := secretsFromBody(response.Body, format, "")
+	if parseErr != nil {
+		return nil, parseErr
 	}
-
-	result, modelErr := parseSecrets(response.Body, "")
-	if modelErr != nil {
-		return nil, &APIError{Err: modelErr, Message: "Unable to parse secrets"}
-	}
-	result.PollETag = pollETag
+	result.PollETag = response.HTTPResponse.Header.Get("X-Poll-ETag")
 	return &GetSecretsV4Result{SecretsResult: result, APISupported: true}, nil
 }
 
