@@ -269,24 +269,25 @@ func TestGetSecretsV4NoPollETagWhenAbsent(t *testing.T) {
 	}
 }
 
-func TestGetSecretsV4NotFoundMeansConfigNotFound(t *testing.T) {
+// A 404 from the v4 download is an ordinary error. The server's own message says whether the
+// config is missing or the route is, which a fixed message cannot.
+func TestGetSecretsV4NotFoundIsAnErrorWithTheServersMessage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"messages":["Could not find requested config 'cfg'"],"success":false}`))
 	}))
 	defer server.Close()
 
 	result, err := GetSecretsV4(testAPIContext(server.URL), "proj", "cfg", "", "", nil)
-	if err != nil {
-		t.Fatalf("expected no error for 404 (caller falls back to v3), got %+v", err)
+	if err == nil {
+		t.Fatalf("expected an error for 404, got %+v", result)
 	}
-	// A 404 means the specific config was not found — a transient, per-config condition.
-	// The server still supports v4, so APISupported stays true (NOT the sticky signal) and
-	// the caller learns about the missing config via ConfigNotFound.
-	if !result.APISupported {
-		t.Fatalf("expected APISupported to remain true on 404 (404 is not the v4-unsupported signal)")
+	if err.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected the error to carry status 404, got %d", err.StatusCode)
 	}
-	if !result.ConfigNotFound {
-		t.Fatalf("expected ConfigNotFound to be true on 404")
+	if !strings.Contains(err.Error(), "Could not find requested config 'cfg'") {
+		t.Fatalf("expected the error to carry the server's message, got %q", err.Error())
 	}
 }
 
@@ -303,9 +304,6 @@ func TestGetSecretsV4NotImplementedMeansAPIUnsupported(t *testing.T) {
 	// A 501 is reserved as the server's signal to stop using v4: the sticky signal.
 	if result.APISupported {
 		t.Fatalf("expected APISupported to be false on 501")
-	}
-	if result.ConfigNotFound {
-		t.Fatalf("expected ConfigNotFound to be false on 501 (501 is not a config-not-found signal)")
 	}
 }
 

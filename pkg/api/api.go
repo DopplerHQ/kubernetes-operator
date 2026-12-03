@@ -261,36 +261,26 @@ type GetSecretsV4Result struct {
 	SecretsResult *models.SecretsResult
 	// APISupported is false ONLY when the server responded 501 (Not Implemented). The design
 	// reserves 501 as the server's signal to stop using v4, and no server sends it today.
-	// Callers treat it as sticky and fall back to GetSecrets (v3). It remains true for 404.
+	// Callers treat it as sticky and fall back to GetSecrets (v3).
 	APISupported bool
-	// ConfigNotFound is true when the server responded 404. A v4 server answers 404 for a
-	// config that does not exist, since v4 never creates one (v3 creates a personal config
-	// on first access). A server with v4 switched off, or one that predates v4, answers 404
-	// too. Either way callers fall back to v3 for this cycle and retry v4 on the next,
-	// rather than pinning the resource to v3 at once.
-	ConfigNotFound bool
 }
 
 // GetSecretsV4 mirrors GetSecrets but downloads against the v4 endpoint, which never
 // accepts If-None-Match and instead returns a fresh etag via the X-Poll-ETag response
 // header (empty when the server could not store one). A 501 response is reported via
-// APISupported=false and a 404 response via ConfigNotFound=true (with APISupported left
-// true). Neither is an error, so the caller can fall back to GetSecrets, but only 501 is the
-// sticky v3-only signal. Any status other than those and 200 is an error.
+// APISupported=false rather than as an error: it is the sticky v3-only signal. Any other
+// status than 200 is an error, a 404 included. A v4 server answers 404 for a config that
+// does not exist, since v4 never creates one (v3 creates a personal config on first access),
+// and a server with v4 switched off, or one that predates v4, answers 404 too.
 func GetSecretsV4(context APIContext, project string, config string, nameTransformer string, format string, secrets []string) (*GetSecretsV4Result, *APIError) {
 	params := secretsDownloadParams(project, config, nameTransformer, format, secrets)
 
 	context.Host = v4Host(context)
 	response, err := GetRequest(context, "/v4/configs/config/secrets/download", nil, params)
 	if err != nil {
-		switch err.StatusCode {
-		case http.StatusNotImplemented:
+		if err.StatusCode == http.StatusNotImplemented {
 			// Reserved as the server's signal to stop using v4: sticky, fall back to v3.
 			return &GetSecretsV4Result{SecretsResult: nil, APISupported: false}, nil
-		case http.StatusNotFound:
-			// No such config, or no v4 on this server: fall back to v3 for this cycle and
-			// retry v4 on the next.
-			return &GetSecretsV4Result{SecretsResult: nil, APISupported: true, ConfigNotFound: true}, nil
 		}
 		return nil, err
 	}

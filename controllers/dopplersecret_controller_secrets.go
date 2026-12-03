@@ -550,9 +550,6 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 	return false, nil
 }
 
-// errV4ConfigNotFound is the logged reason for a 404 from the v4 download.
-var errV4ConfigNotFound = stderrors.New("the server answered 404: no such config, or v4 is not available")
-
 // errV4NoPollETag is the logged reason for a v4 download without an X-Poll-ETag header.
 var errV4NoPollETag = stderrors.New("the response had no X-Poll-ETag header")
 
@@ -605,6 +602,9 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
 	v4Result, apiErr := api.GetSecretsV4(apiContext, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
+		// A 404 is among these: no such config (v4 never creates one), or a server with v4
+		// switched off or predating it. Like any other error it counts as a failure, v3
+		// serves this cycle, v4 is retried on the next, and three in a row go sticky.
 		return r.v4Failed(log, id, "v4 download failed", apiErr)
 	}
 	if !v4Result.APISupported {
@@ -612,13 +612,6 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 		r.PollStates.recordUnsupported(id)
 		return false, nil
 	}
-	if v4Result.ConfigNotFound {
-		// 404: no such config (v4 never creates one), or a server with v4 switched off or
-		// predating it. Counted as an ordinary failure: v3 serves this cycle, v4 is retried
-		// on the next, and three in a row go sticky.
-		return r.v4Failed(log, id, "v4 download failed", errV4ConfigNotFound)
-	}
-
 	secretsResult := v4Result.SecretsResult
 	if secretsResult.PollETag == "" {
 		// The server leaves out X-Poll-ETag when it cannot store one, so the next resync
