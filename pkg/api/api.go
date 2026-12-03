@@ -58,6 +58,9 @@ func isSuccess(statusCode int) bool {
 func GetRequest(context APIContext, path string, headers map[string]string, params []QueryParam) (*APIResponse, *APIError) {
 	url := fmt.Sprintf("%s%s", context.Host, path)
 	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, &APIError{Err: err, Message: "Unable to form request"}
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -66,9 +69,6 @@ func GetRequest(context APIContext, path string, headers map[string]string, para
 		query.Add(param.Key, param.Value)
 	}
 	req.URL.RawQuery = query.Encode()
-	if err != nil {
-		return nil, &APIError{Err: err, Message: "Unable to form request"}
-	}
 
 	return PerformRequest(context, req)
 }

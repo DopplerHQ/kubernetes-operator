@@ -326,6 +326,14 @@ func TestGetSecretsV4OtherErrorStatusReturnsError(t *testing.T) {
 	}
 }
 
+// spec.host is free text. A host that does not parse as a URL must come back as an error.
+func TestGetSecretsReturnsAnErrorForAnUnparsableHost(t *testing.T) {
+	result, err := GetSecrets(testAPIContext("https://api.doppler.com\n"), "", "proj", "cfg", "", "", nil)
+	if err == nil {
+		t.Fatalf("expected an error for an unparsable host, got %+v", result)
+	}
+}
+
 // A v4 download answers 200 or fails. Any other status has no payload to trust, and with a
 // format set its empty body would otherwise be stored as the secrets file.
 func TestGetSecretsV4RequiresStatusOK(t *testing.T) {
