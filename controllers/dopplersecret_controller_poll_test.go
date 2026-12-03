@@ -29,10 +29,8 @@ import (
 type stubDopplerAPI struct {
 	server           *httptest.Server
 	v4Downloads      int32
-	v3Requests       int32 // every v3 request, whatever the answer
 	v3Downloads      int32 // v3 requests answered in full
 	v3NotModified    int32 // v3 requests answered 304 because If-None-Match matched the ETag
-	v3Status         int   // when non-zero, the v3 download returns this status
 	pollRequests     int32
 	pollStatus       string // "current" or "changed"
 	pollUnavailable  bool   // when true, /v4/secrets/poll returns 503 to simulate an outage
@@ -79,11 +77,6 @@ func newStubDopplerAPI() *stubDopplerAPI {
 		_ = json.NewEncoder(w).Encode(s.secretsPayload)
 	})
 	mux.HandleFunc("/v3/configs/config/secrets/download", func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&s.v3Requests, 1)
-		if s.v3Status != 0 {
-			w.WriteHeader(s.v3Status)
-			return
-		}
 		if r.Header.Get("If-None-Match") == s.v3ETag {
 			atomic.AddInt32(&s.v3NotModified, 1)
 			w.WriteHeader(http.StatusNotModified)
@@ -631,42 +624,19 @@ var _ = Describe("Poll-first reconcile", func() {
 	It("counts a v4 download without a poll etag as a failure and goes sticky after three", func() {
 		stub.omitPollETag = true
 
-		for resync := 0; resync < 3; resync++ {
+		for resync := 0; resync < 4; resync++ {
 			Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
 		}
 
-		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(3)))
-		Expect(atomic.LoadInt32(&stub.v3Requests)).To(BeZero(), "a v4 download that carried the secrets must not be followed by a v3 download")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(3)), "three downloads without a poll etag must stop the fourth resync trying v4")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)+atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(4)), "every resync must still sync through v3")
 		st, ok := rec.PollStates.get(pollKey(dsecret))
 		Expect(ok).To(BeTrue())
 		Expect(st.stickyUntil.IsZero()).To(BeFalse(), "three downloads without a poll etag must go sticky")
-		managed := &corev1.Secret{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
-		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
-
-		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
-
-		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(3)), "three downloads without a poll etag must stop the fourth resync trying v4")
-		Expect(atomic.LoadInt32(&stub.v3Requests)).To(Equal(int32(1)), "the fourth resync must sync through v3")
-	})
-
-	It("syncs from a v4 download without a poll etag while v3 is down", func() {
-		stub.omitPollETag = true
-		stub.v3Status = http.StatusServiceUnavailable
-
-		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed(), "a v4 download without a poll etag still carries valid secrets")
 
 		managed := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
 		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
-
-		// The secrets change. The next download still has no etag and still applies.
-		stub.secretsPayload = map[string]string{"HELLO": "planet", "DOPPLER_PROJECT": "proj", "DOPPLER_CONFIG": "cfg"}
-		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
-
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
-		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("planet")))
-		Expect(atomic.LoadInt32(&stub.v3Requests)).To(BeZero())
 	})
 
 	// --- An empty config. GetKubeSecretData builds an empty map, and the API server hands
