@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -30,6 +31,13 @@ type pollState struct {
 	etag          string
 	failures      int       // consecutive poll/download failures
 	stickyUntil   time.Time // v3-only mode until this instant; zero value = not sticky
+
+	// secretUID and secretRV identify the managed Secret as the operator last wrote it, or
+	// last compared it with a download and found it unchanged. A poll "current" can only
+	// stand in for a download while the live Secret is still that object at that
+	// resourceVersion: anything else has been deleted, restored or edited since.
+	secretUID types.UID
+	secretRV  string
 }
 
 // matches reports whether the state was recorded for the spec and token id carries.
@@ -158,9 +166,23 @@ func (ps *pollStates) shouldAttemptAdoption(id pollIdentity) bool {
 	return true
 }
 
+// managedSecretVerified reports whether managedSecret is still the object, at the
+// resourceVersion, that the operator last wrote or last compared with a download. It is false
+// for a missing Secret and for one the operator has not recorded under this identity.
+func (ps *pollStates) managedSecretVerified(id pollIdentity, managedSecret *corev1.Secret) bool {
+	ps.Lock()
+	defer ps.Unlock()
+	st, exists := ps.current(id)
+	if !exists || !st.matches(id) || managedSecret == nil || st.secretRV == "" {
+		return false
+	}
+	return st.secretUID == managedSecret.UID && st.secretRV == managedSecret.ResourceVersion
+}
+
 // recordSuccess (re)creates fresh state after a successful v4 adoption or changed-download.
-// It stores the new etag, clears failures, and marks the resource non-sticky.
-func (ps *pollStates) recordSuccess(id pollIdentity, etag string) {
+// It stores the new etag and the managed Secret as written or verified, clears failures, and
+// marks the resource non-sticky.
+func (ps *pollStates) recordSuccess(id pollIdentity, etag string, managedSecret *corev1.Secret) {
 	ps.Lock()
 	defer ps.Unlock()
 	ps.m[id.key] = &pollState{
@@ -169,7 +191,19 @@ func (ps *pollStates) recordSuccess(id pollIdentity, etag string) {
 		tokenSecretRV: id.tokenSecretRV,
 		etag:          etag,
 		failures:      0,
+		secretUID:     managedSecret.UID,
+		secretRV:      managedSecret.ResourceVersion,
 	}
+}
+
+// recordManagedSecret notes the managed Secret as written or verified by a v3 download. The
+// poll etag, the failure count and any sticky window are left as they are.
+func (ps *pollStates) recordManagedSecret(id pollIdentity, managedSecret *corev1.Secret) {
+	ps.Lock()
+	defer ps.Unlock()
+	st := ps.resetForIdentity(id)
+	st.secretUID = managedSecret.UID
+	st.secretRV = managedSecret.ResourceVersion
 }
 
 // recordPollCurrent clears the consecutive-failure count (and any sticky window) after a

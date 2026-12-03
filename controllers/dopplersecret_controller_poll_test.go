@@ -253,6 +253,68 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
 	})
 
+	// --- A poll "current" says the config has not changed since the etag was issued. It says
+	// nothing about the managed secret, which someone may have restored from an older copy
+	// with the same labels and annotations. The poll can only stand in for a download while
+	// the managed secret is still the object, at the resourceVersion, the operator last wrote
+	// or compared with a download. ---
+
+	// syncTwoVersions syncs HELLO=world and then HELLO=planet, and returns the managed secret
+	// as it was after each.
+	syncTwoVersions := func() (*corev1.Secret, *corev1.Secret) {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		older := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, older)).To(Succeed())
+
+		stub.pollStatus = "changed"
+		stub.secretsPayload = map[string]string{"HELLO": "planet", "DOPPLER_PROJECT": "proj", "DOPPLER_CONFIG": "cfg"}
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		latest := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, latest)).To(Succeed())
+		Expect(latest.Data).To(HaveKeyWithValue("HELLO", []byte("planet")))
+		return older, latest
+	}
+
+	// expectRestoredSecretReplaced reconciles once with the poll answering "current" and
+	// expects a download, not a poll, to put the latest data back.
+	expectRestoredSecretReplaced := func() {
+		stub.pollStatus = "current"
+		pollsBefore := atomic.LoadInt32(&stub.pollRequests)
+		downloadsBefore := atomic.LoadInt32(&stub.v4Downloads)
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(pollsBefore), "a managed secret changed since the last sync must not be polled")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(downloadsBefore+1), "a managed secret changed since the last sync must be downloaded for")
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("planet")), "restored stale data must be replaced")
+	}
+
+	It("replaces stale data restored into the managed secret", func() {
+		older, latest := syncTwoVersions()
+
+		// Put the older data back, leaving the labels and annotations as they are now.
+		latest.Data = older.Data
+		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+
+		expectRestoredSecretReplaced()
+	})
+
+	It("replaces a managed secret deleted and restored from an older copy", func() {
+		older, latest := syncTwoVersions()
+
+		Expect(k8sClient.Delete(ctx, latest)).To(Succeed())
+		restored := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: managedName, Namespace: ns, Labels: latest.Labels, Annotations: latest.Annotations},
+			Type:       latest.Type,
+			Data:       older.Data,
+		}
+		Expect(k8sClient.Create(ctx, restored)).To(Succeed())
+
+		expectRestoredSecretReplaced()
+	})
+
 	// --- Poll state is only valid for the spec and the token it was recorded with. The API
 	// server moves metadata.generation on every spec change, and the token secret's
 	// resourceVersion on every change to the token. ---

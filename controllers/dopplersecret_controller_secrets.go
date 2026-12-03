@@ -252,11 +252,11 @@ func managedSecretData(dopplerSecret secretsv1alpha1.DopplerSecret, secretsResul
 }
 
 // CreateManagedSecret creates a managed Kubernetes secret holding secretData, which the caller
-// built with managedSecretData.
-func (r *DopplerSecretReconciler) CreateManagedSecret(ctx context.Context, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult, secretData map[string][]byte) error {
+// built with managedSecretData. It returns the secret as the API server stored it.
+func (r *DopplerSecretReconciler) CreateManagedSecret(ctx context.Context, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult, secretData map[string][]byte) (*corev1.Secret, error) {
 	processorsVersion, versErr := GetProcessorsVersion(dopplerSecret.Spec.Processors)
 	if versErr != nil {
-		return fmt.Errorf("Failed to compute processors version: %w", versErr)
+		return nil, fmt.Errorf("Failed to compute processors version: %w", versErr)
 	}
 	newKubeSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -270,28 +270,28 @@ func (r *DopplerSecretReconciler) CreateManagedSecret(ctx context.Context, doppl
 	}
 	err := r.Client.Create(ctx, newKubeSecret)
 	if err != nil {
-		return fmt.Errorf("Failed to create Kubernetes secret: %w", err)
+		return nil, fmt.Errorf("Failed to create Kubernetes secret: %w", err)
 	}
 	r.Log.Info("[/] Successfully created new Kubernetes secret")
-	return nil
+	return newKubeSecret, nil
 }
 
 // UpdateManagedSecret updates a managed Kubernetes secret to hold secretData, which the caller
-// built with managedSecretData.
-func (r *DopplerSecretReconciler) UpdateManagedSecret(ctx context.Context, secret corev1.Secret, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult, secretData map[string][]byte) error {
+// built with managedSecretData. It returns the secret as the API server stored it.
+func (r *DopplerSecretReconciler) UpdateManagedSecret(ctx context.Context, secret corev1.Secret, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult, secretData map[string][]byte) (*corev1.Secret, error) {
 	processorsVersion, procsVersErr := GetProcessorsVersion(dopplerSecret.Spec.Processors)
 	if procsVersErr != nil {
-		return fmt.Errorf("Failed to compute processors version: %w", procsVersErr)
+		return nil, fmt.Errorf("Failed to compute processors version: %w", procsVersErr)
 	}
 	secret.Data = secretData
 	secret.ObjectMeta.Annotations = GetKubeSecretAnnotations(secretsResult, processorsVersion, dopplerSecret.Spec.Format, dopplerSecret.Spec.ManagedSecretRef.Annotations, dopplerSecret.GetNamespacedName())
 	secret.ObjectMeta.Labels = GetKubeSecretLabels((dopplerSecret.Spec.ManagedSecretRef.Labels))
 	err := r.Client.Update(ctx, &secret)
 	if err != nil {
-		return fmt.Errorf("Failed to update Kubernetes secret: %w", err)
+		return nil, fmt.Errorf("Failed to update Kubernetes secret: %w", err)
 	}
 	r.Log.Info("[/] Successfully updated existing Kubernetes secret")
-	return nil
+	return &secret, nil
 }
 
 // UpdateSecret updates a Kubernetes secret using the configuration specified in a DopplerSecret
@@ -450,16 +450,24 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	// those cases require rewriting metadata regardless of secret data equality.
 	if existingKubeSecret != nil && len(changes) == 0 && secretDataEqual(existingKubeSecret.Data, secretData) {
 		log.Info("[-] Doppler secrets unchanged after v3 fallback, skipping write to avoid spurious reload", "oldVersion", secretVersion, "fetchedVersion", secretsResult.ETag)
+		r.PollStates.recordManagedSecret(pollID, existingKubeSecret)
 		return nil
 	}
 
 	log.Info("[/] Secrets have been modified", "oldVersion", secretVersion, "newVersion", secretsResult.ETag, "changes", changes)
 
+	var writtenKubeSecret *corev1.Secret
+	var writeErr error
 	if existingKubeSecret == nil {
-		return r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, secretData)
+		writtenKubeSecret, writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, secretData)
 	} else {
-		return r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, secretData)
+		writtenKubeSecret, writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, secretData)
 	}
+	if writeErr != nil {
+		return writeErr
+	}
+	r.PollStates.recordManagedSecret(pollID, writtenKubeSecret)
+	return nil
 }
 
 // secretDataEqual reports whether two managed secret data maps hold the same keys and bytes.
@@ -505,21 +513,20 @@ func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[s
 // fall through to the existing v3 flow. Any v4 failure results in handled=false so reconcile
 // never breaks while v3 still works.
 func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
-	// If the managed secret is missing we can't skip a write on "current", so the poll
-	// path is only eligible when the managed secret already exists.
-	if existingKubeSecret != nil {
-		if etag, ok := r.PollStates.shouldPoll(id); ok {
-			if len(changes) > 0 {
-				// The managed secret no longer matches the spec (changes is computed by
-				// UpdateSecret), so a poll "current" must not serve it as it is. Heal it with a
-				// v4 download rather than the v3 flow: computeV4VersionAnnotation keeps the
-				// version annotation when the data is identical, so the metadata is rewritten
-				// without reloading deployments.
-				log.Info("[/] Managed secret has drifted from the spec, downloading via v4 instead of polling", "changes", changes)
-				return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id)
-			}
+	if etag, ok := r.PollStates.shouldPoll(id); ok {
+		// A poll "current" says the config has not changed since the etag was issued. That
+		// can only stand in for a download while the managed secret is still the object, at
+		// the resourceVersion, the operator last wrote or compared with a download. A
+		// missing, replaced, restored or edited secret is downloaded for instead: any
+		// out-of-band change moves the resourceVersion, including drift in the labels and
+		// annotations the spec sets. The download goes through v4 rather than the v3 flow,
+		// because computeV4VersionAnnotation keeps the version annotation when the data is
+		// identical, so the secret is put right without reloading deployments.
+		if r.PollStates.managedSecretVerified(id, existingKubeSecret) {
 			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id, etag)
 		}
+		log.Info("[/] Managed secret is missing or has changed since the last sync, downloading via v4 instead of polling", "changes", changes)
+		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id)
 	}
 
 	// Attempt v4 adoption when eligible: no state yet, or a state that has never produced a
@@ -628,22 +635,23 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	// expires. A managed secret that has drifted from the spec is still rewritten.
 	if existingKubeSecret != nil && len(changes) == 0 && version == existingKubeSecret.Annotations[kubeSecretVersionAnnotation] {
 		log.Info("[-] Secrets downloaded via v4 match the managed secret, skipping write")
-		r.PollStates.recordSuccess(id, secretsResult.PollETag)
+		r.PollStates.recordSuccess(id, secretsResult.PollETag, existingKubeSecret)
 		return true, nil
 	}
 	secretsResult.ETag = version
 
 	log.Info("[/] Secrets downloaded via v4", "newVersion", secretsResult.ETag)
+	var writtenKubeSecret *corev1.Secret
 	var writeErr error
 	if existingKubeSecret == nil {
-		writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, newData)
+		writtenKubeSecret, writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, newData)
 	} else {
-		writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, newData)
+		writtenKubeSecret, writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, newData)
 	}
 	if writeErr != nil {
 		return true, writeErr
 	}
 
-	r.PollStates.recordSuccess(id, secretsResult.PollETag)
+	r.PollStates.recordSuccess(id, secretsResult.PollETag, writtenKubeSecret)
 	return true, nil
 }

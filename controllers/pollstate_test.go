@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -19,6 +21,11 @@ const (
 )
 
 var testKey = types.NamespacedName{Namespace: "ns", Name: "dopplersecret"}
+
+// testManagedSecret is the managed Secret as the operator last wrote it.
+func testManagedSecret() *corev1.Secret {
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{UID: "secret-uid-1", ResourceVersion: "10"}}
+}
 
 // testIdentity is the identity of the test DopplerSecret at a token Secret resourceVersion
 // and generation.
@@ -51,7 +58,7 @@ func TestPollStateRecordSuccessEnablesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 
 	st, ok := ps.get(testKey)
 	if !ok {
@@ -73,10 +80,10 @@ func TestPollStateChangedUpdatesEtagResetsFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 	ps.recordFailure(testIdentity(testTokenRV, 1))
 	// "changed" branch re-records success with a fresh etag.
-	ps.recordSuccess(testIdentity(testTokenRV, 1), "etag-2")
+	ps.recordSuccess(testIdentity(testTokenRV, 1), "etag-2", testManagedSecret())
 
 	st, _ := ps.get(testKey)
 	if st.etag != "etag-2" {
@@ -90,7 +97,7 @@ func TestPollStateChangedUpdatesEtagResetsFailures(t *testing.T) {
 func TestPollStateFailuresAccumulateAndGoStickyAtThree(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 
 	if sticky := ps.recordFailure(testIdentity(testTokenRV, 1)); sticky {
 		t.Fatalf("did not expect sticky after 1 failure")
@@ -120,7 +127,7 @@ func TestPollStateFailuresAccumulateAndGoStickyAtThree(t *testing.T) {
 func TestPollStateStickyExpiryResumesPolling(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 	ps.recordFailure(testIdentity(testTokenRV, 1))
 	ps.recordFailure(testIdentity(testTokenRV, 1))
 	ps.recordFailure(testIdentity(testTokenRV, 1))
@@ -141,7 +148,7 @@ func TestPollStateStickyExpiryResumesPolling(t *testing.T) {
 func TestPollStateIdentityChangeBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 
 	if _, ok := ps.shouldPoll(testIdentity("token-rv-2", 1)); ok {
 		t.Fatalf("expected shouldPoll=false when the token Secret resourceVersion changes")
@@ -151,7 +158,7 @@ func TestPollStateIdentityChangeBypassesPoll(t *testing.T) {
 func TestPollStateGenerationChangeBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 
 	if _, ok := ps.shouldPoll(testIdentity(testTokenRV, 2)); ok {
 		t.Fatalf("expected shouldPoll=false when generation changes")
@@ -161,7 +168,7 @@ func TestPollStateGenerationChangeBypassesPoll(t *testing.T) {
 func TestPollStateEmptyEtagBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), "")
+	ps.recordSuccess(testIdentity(testTokenRV, 1), "", testManagedSecret())
 
 	if _, ok := ps.shouldPoll(testIdentity(testTokenRV, 1)); ok {
 		t.Fatalf("expected shouldPoll=false when etag is empty")
@@ -171,7 +178,7 @@ func TestPollStateEmptyEtagBypassesPoll(t *testing.T) {
 func TestPollStateUIDRecreateGetsFreshState(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 
 	// A recreate keeps the namespace and name and gets a new UID. The old object's state
 	// must not carry over, and must not stay behind either.
@@ -210,7 +217,7 @@ func TestPollStateUIDRecreateResetsFailures(t *testing.T) {
 func TestPollStateEvict(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 	ps.evict(testKey)
 
 	if _, ok := ps.get(testKey); ok {
@@ -282,7 +289,7 @@ func TestPollStateUnsupportedSelfHealsAfterStickyExpiry(t *testing.T) {
 	if !ps.shouldAttemptAdoption(testIdentity(testTokenRV, 1)) {
 		t.Fatalf("expected adoption eligible after second sticky expiry")
 	}
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 	if _, ok := ps.shouldPoll(testIdentity(testTokenRV, 1)); !ok {
 		t.Fatalf("expected v4 poll path to resume after a success on the re-probe")
 	}
@@ -293,7 +300,7 @@ func TestPollStateJitterWithinBounds(t *testing.T) {
 	ps := newPollStates() // real jitterFn
 	ps.nowFn = fixedClock(&now)
 
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 	ps.recordFailure(testIdentity(testTokenRV, 1))
 	ps.recordFailure(testIdentity(testTokenRV, 1))
 	ps.recordFailure(testIdentity(testTokenRV, 1))
@@ -376,7 +383,7 @@ func TestPollStateAdoptionNotEligibleAfterSuccess(t *testing.T) {
 
 	// A success clears failures and stores an etag; ongoing change detection now flows
 	// through shouldPoll, so adoption must no longer be attempted.
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 	if ps.shouldAttemptAdoption(testIdentity(testTokenRV, 1)) {
 		t.Fatalf("expected adoption NOT eligible after a successful adoption (etag present)")
 	}
@@ -411,7 +418,7 @@ func TestPollStateAdoptionEligibleWhenUnsupportedAfterStickyExpiry(t *testing.T)
 func TestPollStateTokenRotationBypassesPoll(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity("rv-1", 1), testEtag)
+	ps.recordSuccess(testIdentity("rv-1", 1), testEtag, testManagedSecret())
 
 	if _, ok := ps.shouldPoll(testIdentity("rv-1", 1)); !ok {
 		t.Fatalf("expected shouldPoll=true before credential rotation")
@@ -441,7 +448,7 @@ func TestPollStateRecordFailureAfterIdentityChangeEngagesStickyAfterThreeFailure
 	ps := newTestPollStates(&now)
 
 	// Prior success under the OLD identity (e.g. before a credential rotation).
-	ps.recordSuccess(testIdentity("token-rv-old", 1), testEtag)
+	ps.recordSuccess(testIdentity("token-rv-old", 1), testEtag, testManagedSecret())
 
 	newIdentity := "token-rv-new"
 	sticky := ps.recordFailure(testIdentity(newIdentity, 2))
@@ -483,7 +490,7 @@ func TestPollStateRecordUnsupportedAfterIdentityChangeRebindsState(t *testing.T)
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 
-	ps.recordSuccess(testIdentity("token-rv-old", 1), testEtag)
+	ps.recordSuccess(testIdentity("token-rv-old", 1), testEtag, testManagedSecret())
 
 	newIdentity := "token-rv-new"
 	ps.recordUnsupported(testIdentity(newIdentity, 2))
@@ -505,7 +512,7 @@ func TestPollStateRecordUnsupportedAfterIdentityChangeRebindsState(t *testing.T)
 func TestPollStateRecordPollCurrentClearsFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
-	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
 
 	// 2 failures, then a "current" poll, then 2 more failures must NOT be sticky: the 3rd
 	// consecutive failure is required, and the intervening "current" reset the streak.
@@ -549,5 +556,64 @@ func TestPollStateRecordPollCurrentNoOpWhenNoState(t *testing.T) {
 	ps.recordPollCurrent(testIdentity(testTokenRV, 1))
 	if _, ok := ps.get(testKey); ok {
 		t.Fatalf("expected no state to be created by recordPollCurrent on a missing entry")
+	}
+}
+
+// --- The managed Secret as last written or verified ---
+
+func TestPollStateManagedSecretVerifiedOnlyForTheRecordedObjectAndVersion(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+
+	if ps.managedSecretVerified(id, testManagedSecret()) {
+		t.Fatalf("expected no managed Secret to be verified before anything is recorded")
+	}
+
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+
+	if !ps.managedSecretVerified(id, testManagedSecret()) {
+		t.Fatalf("expected the recorded managed Secret to be verified")
+	}
+	if ps.managedSecretVerified(id, nil) {
+		t.Fatalf("expected a missing managed Secret not to be verified")
+	}
+	edited := testManagedSecret()
+	edited.ResourceVersion = "11"
+	if ps.managedSecretVerified(id, edited) {
+		t.Fatalf("expected a managed Secret at another resourceVersion not to be verified")
+	}
+	recreated := testManagedSecret()
+	recreated.UID = "secret-uid-2"
+	if ps.managedSecretVerified(id, recreated) {
+		t.Fatalf("expected a recreated managed Secret not to be verified")
+	}
+	if ps.managedSecretVerified(testIdentity(testTokenRV, 2), testManagedSecret()) {
+		t.Fatalf("expected no managed Secret to be verified for another generation")
+	}
+}
+
+// A v3 download that wrote or verified the managed Secret records it, and nothing else: the
+// poll etag stays usable and the failure count keeps counting v4 failures.
+func TestPollStateRecordManagedSecretKeepsEtagAndFailures(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+	ps.recordFailure(id)
+
+	written := testManagedSecret()
+	written.ResourceVersion = "11"
+	ps.recordManagedSecret(id, written)
+
+	st, _ := ps.get(testKey)
+	if st.etag != testEtag || st.failures != 1 {
+		t.Fatalf("expected etag and failures kept, got %+v", st)
+	}
+	if !ps.managedSecretVerified(id, written) {
+		t.Fatalf("expected the Secret the v3 download wrote to be verified")
+	}
+	if ps.managedSecretVerified(id, testManagedSecret()) {
+		t.Fatalf("expected the earlier resourceVersion to stop being verified")
 	}
 }
