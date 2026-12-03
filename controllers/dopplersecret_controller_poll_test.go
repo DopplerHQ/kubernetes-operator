@@ -11,7 +11,9 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -109,6 +111,24 @@ func (c *secretWriteCountingClient) Update(ctx context.Context, obj client.Objec
 		atomic.AddInt32(&c.secretWrites, 1)
 	}
 	return c.Client.Update(ctx, obj, opts...)
+}
+
+// laggingSecretCache stands in for the filtered Secret cache before it has seen the latest
+// write to one secret: it serves an older copy of that secret and knows no other.
+type laggingSecretCache struct {
+	stale *corev1.Secret
+}
+
+func (c laggingSecretCache) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if key.Namespace != c.stale.Namespace || key.Name != c.stale.Name {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+	}
+	c.stale.DeepCopyInto(obj.(*corev1.Secret))
+	return nil
+}
+
+func (laggingSecretCache) List(_ context.Context, _ client.ObjectList, _ ...client.ListOption) error {
+	return nil
 }
 
 // pollKey is the name poll state is kept under for a DopplerSecret.
@@ -437,6 +457,43 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(k8sClient.Create(ctx, restored)).To(Succeed())
 
 		expectRestoredSecretReplaced()
+	})
+
+	// --- The managed secret is read through a cache, which can lag the operator's own last
+	// write. A reconcile that trusted the older copy would take its own write for a change,
+	// download, and update with the old resourceVersion, which the API server rejects. ---
+
+	It("reads the managed secret from the API server when the cache lags the operator's own write", func() {
+		stale, _ := syncTwoVersions()
+
+		// The cache has not seen the second write yet.
+		rec.CachedSecretReader = laggingSecretCache{stale: stale}
+		rec.APIReader = k8sClient
+		stub.pollStatus = "current"
+		pollsBefore := atomic.LoadInt32(&stub.pollRequests)
+		downloadsBefore := atomic.LoadInt32(&stub.v4Downloads)
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed(), "a lagging cache must not fail the sync")
+
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(downloadsBefore), "the operator's own write must not be downloaded for again")
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(pollsBefore+1), "the secret the operator wrote must still be polled for")
+	})
+
+	It("writes over the fresh copy when the managed secret changed behind a lagging cache", func() {
+		stale, latest := syncTwoVersions()
+
+		// Someone edits the secret, and the cache has seen neither that nor the second write.
+		latest.Data["HELLO"] = []byte("tampered")
+		Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		rec.CachedSecretReader = laggingSecretCache{stale: stale}
+		rec.APIReader = k8sClient
+		stub.pollStatus = "current"
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed(), "the update must go against the copy read from the API server")
+
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.Data).To(HaveKeyWithValue("HELLO", []byte("planet")))
 	})
 
 	// --- Poll state is only valid for the spec and the token it was recorded with. The API

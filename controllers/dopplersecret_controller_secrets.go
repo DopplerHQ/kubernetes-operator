@@ -294,6 +294,31 @@ func (r *DopplerSecretReconciler) UpdateManagedSecret(ctx context.Context, secre
 	return &secret, nil
 }
 
+// confirmManagedSecret returns the managed secret to reconcile against, given the copy read
+// through the cache. The cache can lag the operator's own last write. A reconcile that
+// trusted the older copy would take that write for a change made by someone else, download,
+// and update with the old resourceVersion, which the API server rejects with a conflict. So
+// when the cached copy is not the object and resourceVersion on record, the secret is read
+// once from the API server, and that copy is used from then on. A copy that still differs
+// from the record really has changed.
+func (r *DopplerSecretReconciler) confirmManagedSecret(ctx context.Context, id pollIdentity, namespacedName types.NamespacedName, cached *corev1.Secret) (*corev1.Secret, error) {
+	// Without a cache every read is already from the API server, as is a miss with one.
+	if cached == nil || r.CachedSecretReader == nil || r.APIReader == nil {
+		return cached, nil
+	}
+	if !r.PollStates.managedSecretChanged(id, cached) {
+		return cached, nil
+	}
+	fresh := &corev1.Secret{}
+	if err := r.APIReader.Get(ctx, namespacedName, fresh); err != nil {
+		if errors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return fresh, nil
+}
+
 // UpdateSecret updates a Kubernetes secret using the configuration specified in a DopplerSecret
 func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecret secretsv1alpha1.DopplerSecret) error {
 	log := r.Log.WithValues("dopplersecret", dopplerSecret.GetNamespacedName(), "verifyTLS", dopplerSecret.Spec.VerifyTLS, "host", dopplerSecret.Spec.Host)
@@ -316,12 +341,35 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 		return fmt.Errorf("Failed to get API context: %w", err)
 	}
 
+	if r.PollStates == nil {
+		r.PollStates = newPollStates()
+	}
+	// Poll state is only valid for the spec and the token it was recorded with. The spec is
+	// covered by the generation. The token Secret's ResourceVersion covers an in-place
+	// credential rotation (same Secret name/namespace, new value), which must not leave an
+	// old poll etag trusted against a new credential. tokenSecretResourceVersion comes from
+	// authProvider.GetAPIContext above — the SAME read that produced apiContext's token —
+	// rather than a second, independently-timed GET of the token Secret. A rotation landing
+	// between two separate reads could otherwise pair a token fetched under the OLD credential
+	// with an RV fetched under the NEW one (or vice versa). OIDC with the identity in the spec
+	// has no token Secret, and its ResourceVersion is empty.
+	pollID := pollIdentity{
+		key:           types.NamespacedName{Namespace: dopplerSecret.Namespace, Name: dopplerSecret.Name},
+		uid:           dopplerSecret.GetUID(),
+		generation:    dopplerSecret.GetGeneration(),
+		tokenSecretRV: tokenSecretResourceVersion,
+	}
+
 	managedSecretNamespacedName := types.NamespacedName{
 		Name:      dopplerSecret.Spec.ManagedSecretRef.Name,
 		Namespace: dopplerSecret.Spec.ManagedSecretRef.Namespace,
 	}
 	existingKubeSecret, err := r.GetManagedSecret(ctx, managedSecretNamespacedName)
 	if err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("Failed to fetch managed secret reference: %w", err)
+	}
+	existingKubeSecret, err = r.confirmManagedSecret(ctx, pollID, managedSecretNamespacedName, existingKubeSecret)
+	if err != nil {
 		return fmt.Errorf("Failed to fetch managed secret reference: %w", err)
 	}
 	if existingKubeSecret != nil && existingKubeSecret.Type != corev1.SecretType(dopplerSecret.Spec.ManagedSecretRef.Type) {
@@ -395,25 +443,6 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	// Poll-first reconcile: before falling back to the v3 download, try the in-memory
 	// poll/adoption path. Any v4 failure (poll or download) must never block reconcile;
 	// on failure we fall through to the existing v3 flow below for this cycle.
-	if r.PollStates == nil {
-		r.PollStates = newPollStates()
-	}
-	// Poll state is only valid for the spec and the token it was recorded with. The spec is
-	// covered by the generation. The token Secret's ResourceVersion covers an in-place
-	// credential rotation (same Secret name/namespace, new value), which must not leave an
-	// old poll etag trusted against a new credential. tokenSecretResourceVersion comes from
-	// authProvider.GetAPIContext above — the SAME read that produced apiContext's token —
-	// rather than a second, independently-timed GET of the token Secret. A rotation landing
-	// between two separate reads could otherwise pair a token fetched under the OLD credential
-	// with an RV fetched under the NEW one (or vice versa). OIDC with the identity in the spec
-	// has no token Secret, and its ResourceVersion is empty.
-	pollID := pollIdentity{
-		key:           types.NamespacedName{Namespace: dopplerSecret.Namespace, Name: dopplerSecret.Name},
-		uid:           dopplerSecret.GetUID(),
-		generation:    dopplerSecret.GetGeneration(),
-		tokenSecretRV: tokenSecretResourceVersion,
-	}
-
 	if handled, pollErr := r.reconcilePollFirst(ctx, log, *apiContext, dopplerSecret, existingKubeSecret, changes, pollID); handled {
 		return pollErr
 	}
