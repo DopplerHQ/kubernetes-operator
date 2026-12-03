@@ -233,6 +233,8 @@ annotations:
 
 The Doppler Kubernetes operator reloads deployments by updating an annotation with the name `secrets.doppler.com/secretsupdate.<KUBERNETES_SECRET_NAME>`. When this update is made, Kubernetes will automatically redeploy your pods according to the [deployment's configured strategy](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#strategy).
 
+Rolling the operator back to a version from before the [change check](#reconciling-many-dopplersecrets) reloads a deployment once if its managed secret changed while the newer operator was running, because the older operator does not recognise the secret version the newer one writes.
+
 ### Full Examples
 
 Complete examples of these different deployment configurations can be found below:
