@@ -332,6 +332,11 @@ func TestGetSecretsReturnsAnErrorForAnUnparsableHost(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected an error for an unparsable host, got %+v", result)
 	}
+
+	v4Result, err := GetSecretsV4(testAPIContext("https://api.doppler.com\n"), "proj", "cfg", "", "", nil)
+	if err == nil {
+		t.Fatalf("expected a v4 error for an unparsable host, got %+v", v4Result)
+	}
 }
 
 // A v4 download answers 200 or fails. Any other status has no payload to trust, and with a

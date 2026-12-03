@@ -31,6 +31,9 @@ type APIResponse struct {
 type APIError struct {
 	Err     error
 	Message string
+	// StatusCode is the HTTP status of the response the error came from, or 0 when there
+	// was no response.
+	StatusCode int
 }
 
 type ErrorResponse struct {
@@ -74,14 +77,6 @@ func GetRequest(context APIContext, path string, headers map[string]string, para
 }
 
 func PerformRequest(context APIContext, req *http.Request) (*APIResponse, *APIError) {
-	return performRequest(context, req)
-}
-
-// performRequest executes req and builds an APIResponse/APIError, same as PerformRequest.
-// Any status code listed in passthroughStatusCodes is treated as a successful response
-// (skipping error-body parsing) so callers can distinguish specific non-2xx statuses
-// (e.g. 404/501 meaning "endpoint not supported") from genuine failures.
-func performRequest(context APIContext, req *http.Request, passthroughStatusCodes ...int) (*APIResponse, *APIError) {
 	client := &http.Client{Timeout: 10 * time.Second}
 
 	userAgent := fmt.Sprintf("kubernetes-operator/%s", version.ControllerVersion)
@@ -119,32 +114,22 @@ func performRequest(context APIContext, req *http.Request, passthroughStatusCode
 	}
 	response := &APIResponse{HTTPResponse: r, Body: body}
 
-	for _, code := range passthroughStatusCodes {
-		if r.StatusCode == code {
-			return response, nil
-		}
-	}
-
 	if !isSuccess(r.StatusCode) {
 		if contentType := r.Header.Get("content-type"); strings.HasPrefix(contentType, "application/json") {
 			var errResponse ErrorResponse
 			err := json.Unmarshal(body, &errResponse)
 			if err != nil {
-				return response, &APIError{Err: err, Message: "Unable to load response"}
+				return response, &APIError{Err: err, Message: "Unable to load response", StatusCode: r.StatusCode}
 			}
-			return response, &APIError{Err: nil, Message: strings.Join(errResponse.Messages, "\n")}
+			return response, &APIError{Err: nil, Message: strings.Join(errResponse.Messages, "\n"), StatusCode: r.StatusCode}
 		}
-		return nil, &APIError{Err: fmt.Errorf("%d status code; %d bytes", r.StatusCode, len(body)), Message: "Unable to load response"}
+		return nil, &APIError{Err: fmt.Errorf("%d status code; %d bytes", r.StatusCode, len(body)), Message: "Unable to load response", StatusCode: r.StatusCode}
 	}
 	return response, nil
 }
 
-func GetSecrets(context APIContext, lastETag string, project string, config string, nameTransformer string, format string, secrets []string) (*models.SecretsResult, *APIError) {
-	headers := map[string]string{}
-	if lastETag != "" {
-		headers["If-None-Match"] = lastETag
-	}
-
+// secretsDownloadParams builds the query parameters the v3 and v4 secrets downloads share.
+func secretsDownloadParams(project string, config string, nameTransformer string, format string, secrets []string) []QueryParam {
 	params := []QueryParam{}
 	if project != "" {
 		params = append(params, QueryParam{Key: "project", Value: project})
@@ -161,6 +146,16 @@ func GetSecrets(context APIContext, lastETag string, project string, config stri
 	if format != "" {
 		params = append(params, QueryParam{Key: "format", Value: format})
 	}
+	return params
+}
+
+func GetSecrets(context APIContext, lastETag string, project string, config string, nameTransformer string, format string, secrets []string) (*models.SecretsResult, *APIError) {
+	headers := map[string]string{}
+	if lastETag != "" {
+		headers["If-None-Match"] = lastETag
+	}
+
+	params := secretsDownloadParams(project, config, nameTransformer, format, secrets)
 
 	response, err := GetRequest(context, "/v3/configs/config/secrets/download", headers, params)
 	if err != nil {
@@ -279,55 +274,27 @@ type GetSecretsV4Result struct {
 // (with APISupported left true); both are surfaced without an error so the caller can fall
 // back to GetSecrets, but only 501 is the sticky v3-only signal.
 func GetSecretsV4(context APIContext, project string, config string, nameTransformer string, format string, secrets []string) (*GetSecretsV4Result, *APIError) {
-	params := []QueryParam{}
-	if project != "" {
-		params = append(params, QueryParam{Key: "project", Value: project})
-	}
-	if config != "" {
-		params = append(params, QueryParam{Key: "config", Value: config})
-	}
-	if len(secrets) > 0 {
-		params = append(params, QueryParam{Key: "secrets", Value: strings.Join(secrets, ",")})
-	}
-	if nameTransformer != "" {
-		params = append(params, QueryParam{Key: "name_transformer", Value: nameTransformer})
-	}
-	if format != "" {
-		params = append(params, QueryParam{Key: "format", Value: format})
-	}
+	params := secretsDownloadParams(project, config, nameTransformer, format, secrets)
 
-	url := fmt.Sprintf("%s/v4/configs/config/secrets/download", context.Host)
-	req, reqErr := http.NewRequest("GET", url, nil)
-	if reqErr != nil {
-		return nil, &APIError{Err: reqErr, Message: "Unable to form request"}
-	}
-	query := req.URL.Query()
-	for _, param := range params {
-		query.Add(param.Key, param.Value)
-	}
-	req.URL.RawQuery = query.Encode()
-
-	response, err := performRequest(context, req, http.StatusNotFound, http.StatusNotImplemented)
+	response, err := GetRequest(context, "/v4/configs/config/secrets/download", nil, params)
 	if err != nil {
+		switch err.StatusCode {
+		case http.StatusNotImplemented:
+			// No v4 route on the server: durable/sticky signal, fall back to v3 permanently.
+			return &GetSecretsV4Result{SecretsResult: nil, APISupported: false}, nil
+		case http.StatusNotFound:
+			// This specific config was not found: transient/per-config, fall back to v3 for
+			// this cycle only and retry v4 next cycle. Server still supports v4.
+			return &GetSecretsV4Result{SecretsResult: nil, APISupported: true, ConfigNotFound: true}, nil
+		}
 		return nil, err
 	}
 
-	statusCode := response.HTTPResponse.StatusCode
-	if statusCode == http.StatusNotImplemented {
-		// No v4 route on the server: durable/sticky signal, fall back to v3 permanently.
-		return &GetSecretsV4Result{SecretsResult: nil, APISupported: false}, nil
-	}
-	if statusCode == http.StatusNotFound {
-		// This specific config was not found: transient/per-config, fall back to v3 for
-		// this cycle only and retry v4 next cycle. Server still supports v4.
-		return &GetSecretsV4Result{SecretsResult: nil, APISupported: true, ConfigNotFound: true}, nil
-	}
-
-	if statusCode != http.StatusOK {
+	if statusCode := response.HTTPResponse.StatusCode; statusCode != http.StatusOK {
 		// The v4 download answers 200 or an error. Any other status (a 204 or 304 from
 		// something in between, say) carries no payload, and with a format set its empty
 		// body would be stored as the secrets file.
-		return nil, &APIError{Err: fmt.Errorf("%d status code; %d bytes", statusCode, len(response.Body)), Message: "Unable to load response"}
+		return nil, &APIError{Err: fmt.Errorf("%d status code; %d bytes", statusCode, len(response.Body)), Message: "Unable to load response", StatusCode: statusCode}
 	}
 
 	pollETag := response.HTTPResponse.Header.Get("X-Poll-ETag")
