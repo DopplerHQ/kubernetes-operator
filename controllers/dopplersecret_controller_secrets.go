@@ -242,16 +242,18 @@ func GetProcessorsVersion(processors secretsv1alpha1.SecretProcessors) (string, 
 	return fmt.Sprintf("%x", sha256.Sum256(processorsJson)), nil
 }
 
-// CreateManagedSecret creates a managed Kubernetes secret
-func (r *DopplerSecretReconciler) CreateManagedSecret(ctx context.Context, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult) error {
+// managedSecretData builds the managed secret's data from a Doppler API secrets result.
+func managedSecretData(dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult) (map[string][]byte, error) {
 	var includeSecretsByDefault bool
 	if dopplerSecret.Spec.ManagedSecretRef.Type == string(corev1.SecretTypeOpaque) {
 		includeSecretsByDefault = true
 	}
-	secretData, dataErr := GetKubeSecretData(secretsResult, dopplerSecret.Spec.Processors, includeSecretsByDefault)
-	if dataErr != nil {
-		return fmt.Errorf("Failed to build Kubernetes secret data: %w", dataErr)
-	}
+	return GetKubeSecretData(secretsResult, dopplerSecret.Spec.Processors, includeSecretsByDefault)
+}
+
+// CreateManagedSecret creates a managed Kubernetes secret holding secretData, which the caller
+// built with managedSecretData.
+func (r *DopplerSecretReconciler) CreateManagedSecret(ctx context.Context, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult, secretData map[string][]byte) error {
 	processorsVersion, versErr := GetProcessorsVersion(dopplerSecret.Spec.Processors)
 	if versErr != nil {
 		return fmt.Errorf("Failed to compute processors version: %w", versErr)
@@ -274,16 +276,9 @@ func (r *DopplerSecretReconciler) CreateManagedSecret(ctx context.Context, doppl
 	return nil
 }
 
-// UpdateManagedSecret updates a managed Kubernetes secret
-func (r *DopplerSecretReconciler) UpdateManagedSecret(ctx context.Context, secret corev1.Secret, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult) error {
-	var includeSecretsByDefault bool
-	if dopplerSecret.Spec.ManagedSecretRef.Type == string(corev1.SecretTypeOpaque) {
-		includeSecretsByDefault = true
-	}
-	secretData, dataErr := GetKubeSecretData(secretsResult, dopplerSecret.Spec.Processors, includeSecretsByDefault)
-	if dataErr != nil {
-		return fmt.Errorf("Failed to build Kubernetes secret data: %w", dataErr)
-	}
+// UpdateManagedSecret updates a managed Kubernetes secret to hold secretData, which the caller
+// built with managedSecretData.
+func (r *DopplerSecretReconciler) UpdateManagedSecret(ctx context.Context, secret corev1.Secret, dopplerSecret secretsv1alpha1.DopplerSecret, secretsResult models.SecretsResult, secretData map[string][]byte) error {
 	processorsVersion, procsVersErr := GetProcessorsVersion(dopplerSecret.Spec.Processors)
 	if procsVersErr != nil {
 		return fmt.Errorf("Failed to compute processors version: %w", procsVersErr)
@@ -432,6 +427,11 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 		return nil
 	}
 
+	secretData, dataErr := managedSecretData(dopplerSecret, *secretsResult)
+	if dataErr != nil {
+		return fmt.Errorf("Failed to build Kubernetes secret data: %w", dataErr)
+	}
+
 	// Guard against a spurious reload on v4-adoption -> v3-fallback transitions. After v4
 	// adoption the version annotation is a local random value (see computeV4VersionAnnotation),
 	// not a server-issued ETag. requestedSecretVersion above is sent to the v3 endpoint as
@@ -446,27 +446,17 @@ func (r *DopplerSecretReconciler) UpdateSecret(ctx context.Context, dopplerSecre
 	// Secret and its annotation are left untouched, so no reload fires. When changes is
 	// non-empty (processors/format/labels/annotations changed), always proceed as before, since
 	// those cases require rewriting metadata regardless of secret data equality.
-	if existingKubeSecret != nil && len(changes) == 0 {
-		var includeSecretsByDefault bool
-		if dopplerSecret.Spec.ManagedSecretRef.Type == string(corev1.SecretTypeOpaque) {
-			includeSecretsByDefault = true
-		}
-		newData, dataErr := GetKubeSecretData(*secretsResult, dopplerSecret.Spec.Processors, includeSecretsByDefault)
-		if dataErr != nil {
-			return fmt.Errorf("Failed to build Kubernetes secret data: %w", dataErr)
-		}
-		if secretDataEqual(existingKubeSecret.Data, newData) {
-			log.Info("[-] Doppler secrets unchanged after v3 fallback, skipping write to avoid spurious reload", "oldVersion", secretVersion, "fetchedVersion", secretsResult.ETag)
-			return nil
-		}
+	if existingKubeSecret != nil && len(changes) == 0 && secretDataEqual(existingKubeSecret.Data, secretData) {
+		log.Info("[-] Doppler secrets unchanged after v3 fallback, skipping write to avoid spurious reload", "oldVersion", secretVersion, "fetchedVersion", secretsResult.ETag)
+		return nil
 	}
 
 	log.Info("[/] Secrets have been modified", "oldVersion", secretVersion, "newVersion", secretsResult.ETag, "changes", changes)
 
 	if existingKubeSecret == nil {
-		return r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult)
+		return r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, secretData)
 	} else {
-		return r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult)
+		return r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, secretData)
 	}
 }
 
@@ -550,9 +540,9 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 				// version annotation when the data is identical, so the metadata is rewritten
 				// without reloading deployments.
 				log.Info("[/] Managed secret has drifted from the spec, downloading via v4 instead of polling", "changes", changes)
-				return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
+				return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation)
 			}
-			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation, etag)
+			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation, etag)
 		}
 	}
 
@@ -560,7 +550,7 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 	// usable etag, still supports v4, and is past any sticky back-off. This retries transient
 	// first-adoption failures instead of permanently locking the resource onto v3.
 	if r.PollStates.shouldAttemptAdoption(uid, identityHash, generation) {
-		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
+		return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation)
 	}
 
 	// State exists but neither poll nor adoption is eligible (empty etag while sticky, or
@@ -593,7 +583,7 @@ func (r *DopplerSecretReconciler) v4Failed(log logr.Logger, uid types.UID, ident
 // reconcilePoll consults the v4 poll endpoint for an existing, eligible resource. The etag
 // is supplied by the caller (copied out of poll state under the mutex by shouldPoll) so this
 // function never dereferences the shared *pollState.
-func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, uid types.UID, identityHash string, generation int64, etag string) (bool, error) {
+func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, uid types.UID, identityHash string, generation int64, etag string) (bool, error) {
 	pollResult, err := api.PollSecretsChange(apiContext, etag)
 	if err != nil || pollResult == api.PollUnavailable {
 		return r.v4Failed(log, uid, identityHash, generation, "Poll unavailable", err)
@@ -609,16 +599,17 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 	}
 
 	// PollChanged: download via v4 and apply.
-	return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, uid, identityHash, generation)
+	return r.downloadV4AndApply(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, uid, identityHash, generation)
 }
 
 // downloadV4AndApply downloads secrets via v4 and writes the managed secret using the exact
-// same create/update path as the v3 flow. On a clean success it records fresh poll state.
+// same create/update path as the v3 flow, unless the managed secret already holds the same
+// data and matches the spec (changes is empty). On a clean success it records fresh poll state.
 // On 501 (no v4 route) it flags v4 unsupported (sticky) and returns handled=false. On a 404
 // (config not found) or any other error it records a NON-sticky failure and returns
 // handled=false so the resource retries v4 next cycle rather than being pinned to v3. In all
 // non-success cases the caller falls through to v3 for this cycle.
-func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, uid types.UID, identityHash string, generation int64) (bool, error) {
+func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, uid types.UID, identityHash string, generation int64) (bool, error) {
 	v4Result, apiErr := api.GetSecretsV4(apiContext, dopplerSecret.Spec.Project, dopplerSecret.Spec.Config, dopplerSecret.Spec.NameTransformer, dopplerSecret.Spec.Format, dopplerSecret.Spec.Secrets)
 	if apiErr != nil {
 		return r.v4Failed(log, uid, identityHash, generation, "v4 download failed", apiErr)
@@ -649,22 +640,29 @@ func (r *DopplerSecretReconciler) downloadV4AndApply(ctx context.Context, log lo
 	// annotation changing, so byte-compare the newly-built Secret data against the existing
 	// managed Secret's data to decide whether the version annotation should carry forward
 	// unchanged or mint a fresh one. See computeV4VersionAnnotation.
-	var includeSecretsByDefault bool
-	if dopplerSecret.Spec.ManagedSecretRef.Type == string(corev1.SecretTypeOpaque) {
-		includeSecretsByDefault = true
-	}
-	newData, dataErr := GetKubeSecretData(*secretsResult, dopplerSecret.Spec.Processors, includeSecretsByDefault)
+	newData, dataErr := managedSecretData(dopplerSecret, *secretsResult)
 	if dataErr != nil {
 		return r.v4Failed(log, uid, identityHash, generation, "Failed to build Kubernetes secret data from v4 download", dataErr)
 	}
-	secretsResult.ETag = computeV4VersionAnnotation(existingKubeSecret, newData)
+	version := computeV4VersionAnnotation(existingKubeSecret, newData)
+
+	// computeV4VersionAnnotation keeps the existing version only when the data is identical.
+	// If the metadata matches the spec as well (changes is empty), a write would move nothing
+	// but the last-updated annotation, on every operator restart and every time the poll etag
+	// expires. A managed secret that has drifted from the spec is still rewritten.
+	if existingKubeSecret != nil && len(changes) == 0 && version == existingKubeSecret.Annotations[kubeSecretVersionAnnotation] {
+		log.Info("[-] Secrets downloaded via v4 match the managed secret, skipping write")
+		r.PollStates.recordSuccess(uid, secretsResult.PollETag, identityHash, generation)
+		return true, nil
+	}
+	secretsResult.ETag = version
 
 	log.Info("[/] Secrets downloaded via v4", "newVersion", secretsResult.ETag)
 	var writeErr error
 	if existingKubeSecret == nil {
-		writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult)
+		writeErr = r.CreateManagedSecret(ctx, dopplerSecret, *secretsResult, newData)
 	} else {
-		writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult)
+		writeErr = r.UpdateManagedSecret(ctx, *existingKubeSecret, dopplerSecret, *secretsResult, newData)
 	}
 	if writeErr != nil {
 		return true, writeErr

@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -83,6 +84,26 @@ func newStubDopplerAPI() *stubDopplerAPI {
 }
 
 func (s *stubDopplerAPI) Close() { s.server.Close() }
+
+// secretWriteCountingClient counts the Secret creates and updates made through it.
+type secretWriteCountingClient struct {
+	client.Client
+	secretWrites int32
+}
+
+func (c *secretWriteCountingClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		atomic.AddInt32(&c.secretWrites, 1)
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *secretWriteCountingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		atomic.AddInt32(&c.secretWrites, 1)
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
 
 // mustIdentityHash returns the identity hash stored in poll state for a UID.
 func mustIdentityHash(rec *DopplerSecretReconciler, uid types.UID) string {
@@ -225,6 +246,40 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, recreated)).To(Succeed(), "a missing managed secret must be recreated even when the poll reports current")
 		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
 		Expect(recreated.UID).ToNot(Equal(managed.UID))
+	})
+
+	// --- A v4 download whose data matches the managed secret must not rewrite it. A rewrite
+	// would only move the last-updated annotation, on every operator restart and every time
+	// the poll etag expires. ---
+
+	It("does not rewrite an unchanged managed secret on the first download after a restart", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		// A restarted operator has no poll state and downloads again.
+		counting := &secretWriteCountingClient{Client: k8sClient}
+		restarted := &DopplerSecretReconciler{Client: counting, Log: ctrllog.Log, Scheme: k8sClient.Scheme(), PollStates: newPollStates()}
+		Expect(restarted.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
+		Expect(atomic.LoadInt32(&counting.secretWrites)).To(BeZero(), "an unchanged managed secret must not be rewritten")
+		_, pollEligible := restarted.PollStates.shouldPoll(dsecret.UID, mustIdentityHash(restarted, dsecret.UID), dsecret.Generation)
+		Expect(pollEligible).To(BeTrue(), "the download must still leave the resource eligible to poll")
+	})
+
+	It("does not rewrite the managed secret when the poll reports a change the data does not show", func() {
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		counting := &secretWriteCountingClient{Client: k8sClient}
+		rec.Client = counting
+
+		stub.pollStatus = "changed"
+		stub.pollETag = "poll-etag-2"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(2)))
+		Expect(atomic.LoadInt32(&counting.secretWrites)).To(BeZero(), "an unchanged managed secret must not be rewritten")
+		etag, pollEligible := rec.PollStates.shouldPoll(dsecret.UID, mustIdentityHash(rec, dsecret.UID), dsecret.Generation)
+		Expect(pollEligible).To(BeTrue())
+		Expect(etag).To(Equal("poll-etag-2"), "the next poll must use the etag from the latest download")
 	})
 
 	// --- The server leaves out X-Poll-ETag when it cannot store one. Such a download gives
