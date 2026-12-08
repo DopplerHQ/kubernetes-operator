@@ -31,7 +31,7 @@ func TestPollSecretsChangeCurrent(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
+	result, _, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
 	if err != nil {
 		t.Fatalf("expected no error, got %+v", err)
 	}
@@ -59,7 +59,7 @@ func TestPollSecretsChangeChanged(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
+	result, _, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
 	if err != nil {
 		t.Fatalf("expected no error, got %+v", err)
 	}
@@ -92,7 +92,7 @@ func TestPollSecretsChangeMapping(t *testing.T) {
 			}))
 			defer server.Close()
 
-			result, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
+			result, _, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
 			if result != tc.expected {
 				t.Fatalf("status %d: expected %v, got %v", tc.statusCode, tc.expected, result)
 			}
@@ -101,6 +101,64 @@ func TestPollSecretsChangeMapping(t *testing.T) {
 			}
 			if tc.expected != PollUnavailable && err != nil {
 				t.Fatalf("status %d: expected no error, got %+v", tc.statusCode, err)
+			}
+		})
+	}
+}
+
+// A hold is a 503 or 429 with a delta-seconds Retry-After, and its delay is clamped to
+// [1s, 15m]. Anything else stays an ordinary failure, including an HTTP-date Retry-After.
+func TestPollSecretsChangeHold(t *testing.T) {
+	cases := []struct {
+		name       string
+		statusCode int
+		retryAfter string // "" sends no Retry-After header
+		expected   PollResult
+		delay      time.Duration
+	}{
+		{"503WithRetryAfter", http.StatusServiceUnavailable, "30", PollHold, 30 * time.Second},
+		{"429WithRetryAfter", http.StatusTooManyRequests, "120", PollHold, 2 * time.Minute},
+		{"503WithoutRetryAfter", http.StatusServiceUnavailable, "", PollUnavailable, 0},
+		{"429WithoutRetryAfter", http.StatusTooManyRequests, "", PollUnavailable, 0},
+		{"503WithHTTPDate", http.StatusServiceUnavailable, "Wed, 21 Oct 2026 07:28:00 GMT", PollUnavailable, 0},
+		{"503WithNegative", http.StatusServiceUnavailable, "-5", PollUnavailable, 0},
+		{"503WithFraction", http.StatusServiceUnavailable, "1.5", PollUnavailable, 0},
+		{"503WithGarbage", http.StatusServiceUnavailable, "soon", PollUnavailable, 0},
+		{"500WithRetryAfter", http.StatusInternalServerError, "30", PollUnavailable, 0},
+		{"502WithRetryAfter", http.StatusBadGateway, "30", PollUnavailable, 0},
+		{"ZeroClampedUp", http.StatusServiceUnavailable, "0", PollHold, time.Second},
+		{"AtMaximum", http.StatusServiceUnavailable, "900", PollHold, 15 * time.Minute},
+		{"AboveMaximumClampedDown", http.StatusServiceUnavailable, "901", PollHold, 15 * time.Minute},
+		{"HugeClampedDown", http.StatusTooManyRequests, "99999999999999999999999", PollHold, 15 * time.Minute},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.statusCode)
+			}))
+			defer server.Close()
+
+			result, delay, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
+			if result != tc.expected {
+				t.Fatalf("expected %v, got %v", tc.expected, result)
+			}
+			if delay != tc.delay {
+				t.Fatalf("expected delay %v, got %v", tc.delay, delay)
+			}
+			if tc.expected == PollHold && err != nil {
+				t.Fatalf("expected no error for a hold, got %+v", err)
+			}
+			if tc.expected == PollUnavailable {
+				if err == nil {
+					t.Fatalf("expected an error")
+				}
+				if strings.Contains(err.Error(), testEtag) {
+					t.Fatalf("error must never contain the etag: %v", err)
+				}
 			}
 		})
 	}
@@ -115,7 +173,7 @@ func TestPollSecretsChangeTimeout(t *testing.T) {
 	defer server.Close()
 
 	start := time.Now()
-	result, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
+	result, _, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
 	elapsed := time.Since(start)
 
 	if result != PollUnavailable {
@@ -134,7 +192,7 @@ func TestPollSecretsChangeConnectionError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	server.Close()
 
-	result, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
+	result, _, err := PollSecretsChange(testAPIContext(server.URL), testEtag)
 	if result != PollUnavailable {
 		t.Fatalf("expected PollUnavailable, got %v", result)
 	}
@@ -155,7 +213,7 @@ func TestPollSecretsChangeNoBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, _ = PollSecretsChange(testAPIContext(server.URL), testEtag)
+	_, _, _ = PollSecretsChange(testAPIContext(server.URL), testEtag)
 	if capturedMethod != http.MethodGet {
 		t.Fatalf("expected GET, got %s", capturedMethod)
 	}
@@ -171,7 +229,7 @@ func TestPollSecretsChangeEtagNeverInURL(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, _ = PollSecretsChange(testAPIContext(server.URL), testEtag)
+	_, _, _ = PollSecretsChange(testAPIContext(server.URL), testEtag)
 
 	if strings.Contains(capturedURL, testEtag) {
 		t.Fatalf("etag must ride in the If-None-Match header, not the URL: %s", capturedURL)
@@ -200,7 +258,7 @@ func TestPollSecretsChangeDoesNotFollowRedirects(t *testing.T) {
 			}))
 			defer origin.Close()
 
-			result, err := PollSecretsChange(testAPIContext(origin.URL), testEtag)
+			result, _, err := PollSecretsChange(testAPIContext(origin.URL), testEtag)
 
 			if result != PollUnavailable {
 				t.Errorf("expected PollUnavailable for a redirect, got %v", result)
@@ -335,7 +393,7 @@ func TestV4RequestsTolerateATrailingSlashOnTheHost(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, err := PollSecretsChange(testAPIContext(server.URL+"/"), testEtag); err != nil {
+	if _, _, err := PollSecretsChange(testAPIContext(server.URL+"/"), testEtag); err != nil {
 		t.Fatalf("poll: %v", err)
 	}
 	if _, err := GetSecretsV4(testAPIContext(server.URL+"/"), "proj", "cfg", "", "", nil); err != nil {

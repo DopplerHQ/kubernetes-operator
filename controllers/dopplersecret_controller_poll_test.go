@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -34,6 +35,7 @@ type stubDopplerAPI struct {
 	pollRequests     int32
 	pollStatus       string // "current" or "changed"
 	pollUnavailable  bool   // when true, /v4/secrets/poll returns 503 to simulate an outage
+	pollRetryAfter   string // when non-empty, /v4/secrets/poll returns 503 with this Retry-After, a hold
 	v4DownloadStatus int    // when non-zero, /v4/configs/config/secrets/download returns this status
 	omitPollETag     bool   // when true, the v4 download leaves out X-Poll-ETag, as the server does when its Redis is down
 	secretsPayload   map[string]string
@@ -52,6 +54,11 @@ func newStubDopplerAPI() *stubDopplerAPI {
 	mux.HandleFunc("/v4/secrets/poll", func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&s.pollRequests, 1)
 		if s.pollUnavailable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if s.pollRetryAfter != "" {
+			w.Header().Set("Retry-After", s.pollRetryAfter)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -843,6 +850,117 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(managedAfter.Data).To(HaveKeyWithValue("HELLO", []byte("planet")))
 		Expect(managedAfter.Annotations[kubeSecretVersionAnnotation]).To(Equal("v3-etag-2"), "version annotation must become the v3 ETag when data actually changed")
 		Expect(managedAfter.Annotations[kubeSecretVersionAnnotation]).ToNot(Equal(versionBefore))
+	})
+
+	// --- Poll holds. During an outage the poll service answers 503 or 429 with a Retry-After
+	// in seconds, asking the operator to keep the secrets it has rather than fall back to v3,
+	// so the outage does not send every operator to the API at once. ---
+
+	// adoptWithClock adopts the resource through v4 with the poll state on a clock the test
+	// moves, and returns the managed secret as written.
+	adoptWithClock := func(now *time.Time) *corev1.Secret {
+		rec.PollStates.nowFn = fixedClock(now)
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		adopted := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, adopted)).To(Succeed())
+		return adopted
+	}
+
+	It("keeps the managed secret on a poll hold without downloading or counting a failure", func() {
+		now := time.Unix(1000, 0)
+		adopted := adoptWithClock(&now)
+		v4DownloadsBefore := atomic.LoadInt32(&stub.v4Downloads)
+
+		// More holds in a row than the failure threshold, each after the last one ended.
+		stub.pollRetryAfter = "30"
+		for resync := 0; resync < stickyFailureThreshold+1; resync++ {
+			Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+			now = now.Add(30 * time.Second)
+		}
+
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(stickyFailureThreshold+1)), "each resync after a hold ended must poll")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(v4DownloadsBefore), "a hold must not download through v4")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(0)), "a hold must not fall back to v3")
+		Expect(atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(0)), "a hold must not fall back to v3")
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.ResourceVersion).To(Equal(adopted.ResourceVersion), "a hold must not rewrite the managed secret")
+
+		st, _ := rec.PollStates.get(pollKey(dsecret))
+		Expect(st.failures).To(Equal(0), "holds must not count as failures")
+		Expect(st.stickyUntil.IsZero()).To(BeTrue(), "holds must never make the resource sticky")
+	})
+
+	It("makes no poll request while a hold is in effect and polls again once it ends", func() {
+		now := time.Unix(1000, 0)
+		adoptWithClock(&now)
+
+		stub.pollRetryAfter = "120"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(1)))
+
+		// Inside the hold the poll endpoint is not asked at all, even if it has recovered.
+		stub.pollRetryAfter = ""
+		stub.pollStatus = "current"
+		now = now.Add(119 * time.Second)
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(1)), "a reconcile inside the hold must not poll")
+		Expect(atomic.LoadInt32(&stub.v4Downloads)).To(Equal(int32(1)), "a reconcile inside the hold must not download")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(0)), "a reconcile inside the hold must not fall back to v3")
+
+		// Once the hold ends the resource polls, and a "current" ends the streak.
+		now = now.Add(time.Second)
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(2)), "the reconcile after the hold ends must poll")
+		st, _ := rec.PollStates.get(pollKey(dsecret))
+		Expect(st.holdSince.IsZero()).To(BeTrue(), "a poll \"current\" must clear the hold streak")
+		Expect(st.holdUntil.IsZero()).To(BeTrue(), "a poll \"current\" must clear the hold streak")
+	})
+
+	It("falls back to v3 once a hold streak has lasted the maximum, without counting a failure", func() {
+		now := time.Unix(1000, 0)
+		adopted := adoptWithClock(&now)
+
+		stub.pollRetryAfter = "900"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(0)))
+
+		now = now.Add(maxHold)
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(2)))
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)), "a hold past maxHold must fall back to v3")
+		managed := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
+		Expect(managed.ResourceVersion).To(Equal(adopted.ResourceVersion), "an unchanged managed secret must not be rewritten")
+
+		st, _ := rec.PollStates.get(pollKey(dsecret))
+		Expect(st.failures).To(Equal(0), "the fallback at maxHold must not count as a failure")
+		Expect(st.holdSince.IsZero()).To(BeTrue(), "the fallback at maxHold must clear the hold streak")
+		Expect(st.holdUntil.IsZero()).To(BeTrue(), "the fallback at maxHold must clear the hold streak")
+
+		// The next hold starts a fresh streak and keeps the secret again.
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(3)))
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)), "the hold after the fallback must start a fresh streak")
+		Expect(atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(0)))
+		st, _ = rec.PollStates.get(pollKey(dsecret))
+		Expect(st.holdSince).To(Equal(now))
+	})
+
+	It("recreates a managed secret deleted while a hold is in effect", func() {
+		now := time.Unix(1000, 0)
+		adopted := adoptWithClock(&now)
+
+		stub.pollRetryAfter = "600"
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, adopted)).To(Succeed())
+
+		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
+
+		recreated := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, recreated)).To(Succeed(), "a hold must not cover a missing managed secret")
+		Expect(recreated.Data).To(HaveKeyWithValue("HELLO", []byte("world")))
+		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(1)), "the repair downloads without polling")
 	})
 
 	// --- 404-vs-501 sticky distinction: a 404 (no such config, or a server without v4) must

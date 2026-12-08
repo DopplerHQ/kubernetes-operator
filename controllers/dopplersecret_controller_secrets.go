@@ -561,8 +561,8 @@ func computeV4VersionAnnotation(existingKubeSecret *corev1.Secret, newData map[s
 }
 
 // reconcilePollFirst runs the poll-first / v4-adoption logic. It returns handled=true when
-// it has fully resolved this reconcile cycle (either by returning early on a poll "current",
-// or by writing the managed secret from a v4 download); handled=false means the caller must
+// it has fully resolved this reconcile cycle (either by returning early on a poll "current"
+// or hold, or by writing the managed secret from a v4 download); handled=false means the caller must
 // fall through to the existing v3 flow. Any v4 failure results in handled=false so reconcile
 // never breaks while v3 still works.
 func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity) (bool, error) {
@@ -576,6 +576,12 @@ func (r *DopplerSecretReconciler) reconcilePollFirst(ctx context.Context, log lo
 		// because computeV4VersionAnnotation keeps the version annotation when the data is
 		// identical, so the secret is put right without reloading deployments.
 		if r.PollStates.managedSecretVerified(id, existingKubeSecret) {
+			// While a poll hold is in effect the poll service has asked for no requests, and
+			// the verified secret is kept as it is.
+			if r.PollStates.held(id) {
+				log.Info("[-] Poll hold in effect, keeping the managed secret without polling")
+				return true, nil
+			}
 			return r.reconcilePoll(ctx, log, apiContext, dopplerSecret, existingKubeSecret, changes, id, etag)
 		}
 		log.Info("[/] Managed secret is missing or has changed since the last sync, downloading via v4 instead of polling", "changes", changes)
@@ -616,9 +622,22 @@ func (r *DopplerSecretReconciler) v4Failed(log logr.Logger, id pollIdentity, mes
 // is supplied by the caller (copied out of poll state under the mutex by shouldPoll) so this
 // function never dereferences the shared *pollState.
 func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Logger, apiContext api.APIContext, dopplerSecret secretsv1alpha1.DopplerSecret, existingKubeSecret *corev1.Secret, changes []string, id pollIdentity, etag string) (bool, error) {
-	pollResult, err := api.PollSecretsChange(apiContext, etag)
+	pollResult, holdDelay, err := api.PollSecretsChange(apiContext, etag)
 	if err != nil || pollResult == api.PollUnavailable {
 		return r.v4Failed(log, id, "Poll unavailable", err)
+	}
+
+	if pollResult == api.PollHold {
+		// The poll service asked to keep the secrets as they are rather than fall back to
+		// v3, so its outage does not send every operator to the API at once. A hold is not
+		// a failure and never counts towards sticky mode. Once a streak of holds has run
+		// for maxHold, the next one is refused and v3 refreshes the secret for this cycle.
+		if r.PollStates.recordHold(id, holdDelay) {
+			log.Info("[-] Poll service asked to hold, keeping the managed secret", "retryAfter", holdDelay.String())
+			return true, nil
+		}
+		log.Info("[-] Poll hold has lasted the maximum, falling back to v3 for this cycle", "maxHold", maxHold.String())
+		return false, nil
 	}
 
 	if pollResult == api.PollCurrent {

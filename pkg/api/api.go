@@ -3,10 +3,12 @@ package api
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -204,26 +206,37 @@ const (
 	PollCurrent PollResult = iota
 	PollChanged
 	PollUnavailable
+	// PollHold is the server asking the client to keep the secrets it has, not to fall back
+	// to another download, and to poll again after the returned delay.
+	PollHold
 )
 
 // pollTimeout is the dedicated (short) timeout used for poll requests so that
 // polling never blocks the caller's reconcile/poll loop.
 const pollTimeout = 2 * time.Second
 
+// The delay of a poll hold is clamped to [pollHoldMinDelay, pollHoldMaxDelay].
+const (
+	pollHoldMinDelay = time.Second
+	pollHoldMaxDelay = 15 * time.Minute
+)
+
 // PollSecretsChange checks whether the secrets for a config have changed since the
 // given etag. This hits the unauthenticated v4 poll endpoint via a status-code-only
 // wire protocol: the etag is only ever sent in the quoted If-None-Match request
 // header and must never appear in a URL, log line, or error message. There is no
 // response body to parse on any status code. A 304 means the etag's epoch still
-// matches (current); a 200 means it changed; any other status, timeout, or
-// connection error is reported as PollUnavailable so callers can safely fall back
-// to their existing polling/refresh strategy.
-func PollSecretsChange(context APIContext, etag string) (PollResult, error) {
+// matches (current); a 200 means it changed; a 503 or 429 with a delta-seconds
+// Retry-After is a hold, returned with its delay clamped to [1s, 15m]. Any other
+// status, timeout, or connection error is reported as PollUnavailable so callers can
+// safely fall back to their existing polling/refresh strategy. The delay is zero for
+// every result but PollHold.
+func PollSecretsChange(context APIContext, etag string) (PollResult, time.Duration, error) {
 	url := fmt.Sprintf("%s/v4/secrets/poll", v4Host(context))
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return PollUnavailable, fmt.Errorf("unable to build poll request: %w", err)
+		return PollUnavailable, 0, fmt.Errorf("unable to build poll request: %w", err)
 	}
 	req.Header.Set("If-None-Match", fmt.Sprintf("%q", etag))
 	req.Header.Set("Cache-Control", "no-store")
@@ -247,21 +260,44 @@ func PollSecretsChange(context APIContext, etag string) (PollResult, error) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return PollUnavailable, fmt.Errorf("unable to poll for secrets changes: %w", err)
+		return PollUnavailable, 0, fmt.Errorf("unable to poll for secrets changes: %w", err)
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		return PollCurrent, nil
+		return PollCurrent, 0, nil
 	case http.StatusOK:
-		return PollChanged, nil
+		return PollChanged, 0, nil
 	default:
+		if delay, ok := pollHoldDelay(resp); ok {
+			return PollHold, delay, nil
+		}
 		// Deliberately report only the status code: the response has no body to parse
 		// under the new protocol, and the etag must never appear in an error string
 		// that callers may log.
-		return PollUnavailable, fmt.Errorf("poll request failed with HTTP %d", resp.StatusCode)
+		return PollUnavailable, 0, fmt.Errorf("poll request failed with HTTP %d", resp.StatusCode)
 	}
+}
+
+// pollHoldDelay reports whether a poll response is a hold, and its delay clamped to
+// [pollHoldMinDelay, pollHoldMaxDelay]. A hold is a 503 or 429 whose Retry-After is a
+// non-negative integer number of seconds. An HTTP-date, a missing header or any other value
+// is not a hold, so the response stays an ordinary poll failure. A number too large to parse
+// is still a number of seconds, and is clamped like any other.
+func pollHoldDelay(resp *http.Response) (time.Duration, bool) {
+	if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusTooManyRequests {
+		return 0, false
+	}
+	seconds, err := strconv.ParseUint(resp.Header.Get("Retry-After"), 10, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, false
+	}
+	// Compare in seconds before converting, so a large value cannot overflow the Duration.
+	if err != nil || seconds > uint64(pollHoldMaxDelay/time.Second) {
+		return pollHoldMaxDelay, true
+	}
+	return max(time.Duration(seconds)*time.Second, pollHoldMinDelay), true
 }
 
 // GetSecretsV4Result is the result of a GetSecretsV4 call.
