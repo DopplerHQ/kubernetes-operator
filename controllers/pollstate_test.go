@@ -34,11 +34,12 @@ func testIdentity(tokenSecretRV string, generation int64) pollIdentity {
 }
 
 // newTestPollStates builds a pollStates with a deterministic clock and zero jitter so
-// sticky expiry is exactly now+stickyBaseDuration.
+// sticky expiry is exactly now+stickyBaseDuration and a hold streak's limit now+maxHold.
 func newTestPollStates(now *time.Time) *pollStates {
 	ps := newPollStates()
 	ps.nowFn = fixedClock(now)
 	ps.jitterFn = func() time.Duration { return 0 }
+	ps.holdJitterFn = func() time.Duration { return 0 }
 	return ps
 }
 
@@ -737,8 +738,8 @@ func TestPollStateHoldStartsStreakWithoutCountingFailures(t *testing.T) {
 		t.Fatalf("expected the first hold to be honored")
 	}
 	st, _ := ps.get(testKey)
-	if !st.holdSince.Equal(start) || !st.holdUntil.Equal(start.Add(30*time.Second)) {
-		t.Fatalf("expected holdSince=%v holdUntil=%v, got %v and %v", start, start.Add(30*time.Second), st.holdSince, st.holdUntil)
+	if !st.holdLimit.Equal(start.Add(maxHold)) || !st.holdUntil.Equal(start.Add(30*time.Second)) {
+		t.Fatalf("expected holdLimit=%v holdUntil=%v, got %v and %v", start.Add(maxHold), start.Add(30*time.Second), st.holdLimit, st.holdUntil)
 	}
 	if st.failures != 2 || !st.stickyUntil.IsZero() {
 		t.Fatalf("expected a hold to leave failures=2 and no sticky window, got %d and %v", st.failures, st.stickyUntil)
@@ -747,7 +748,7 @@ func TestPollStateHoldStartsStreakWithoutCountingFailures(t *testing.T) {
 		t.Fatalf("expected the hold to be in effect before holdUntil")
 	}
 
-	// A later hold in the same streak keeps holdSince and moves holdUntil.
+	// A later hold in the same streak keeps holdLimit and moves holdUntil.
 	now = now.Add(30 * time.Second)
 	if ps.held(id) {
 		t.Fatalf("expected the hold to end at holdUntil")
@@ -756,8 +757,8 @@ func TestPollStateHoldStartsStreakWithoutCountingFailures(t *testing.T) {
 		t.Fatalf("expected a hold within maxHold to be honored")
 	}
 	st, _ = ps.get(testKey)
-	if !st.holdSince.Equal(start) || !st.holdUntil.Equal(now.Add(time.Minute)) {
-		t.Fatalf("expected holdSince=%v holdUntil=%v, got %v and %v", start, now.Add(time.Minute), st.holdSince, st.holdUntil)
+	if !st.holdLimit.Equal(start.Add(maxHold)) || !st.holdUntil.Equal(now.Add(time.Minute)) {
+		t.Fatalf("expected holdLimit=%v holdUntil=%v, got %v and %v", start.Add(maxHold), now.Add(time.Minute), st.holdLimit, st.holdUntil)
 	}
 }
 
@@ -775,7 +776,7 @@ func TestPollStateHoldNeverRunsPastMaxHold(t *testing.T) {
 	}
 	st, _ := ps.get(testKey)
 	if want := start.Add(maxHold); !st.holdUntil.Equal(want) {
-		t.Fatalf("expected holdUntil capped at holdSince+maxHold=%v, got %v", want, st.holdUntil)
+		t.Fatalf("expected holdUntil capped at the streak limit %v, got %v", want, st.holdUntil)
 	}
 }
 
@@ -792,10 +793,10 @@ func TestPollStateHoldPastMaxHoldIsRefusedAndClearsTheStreak(t *testing.T) {
 		}
 		now = now.Add(maxHold)
 		if ps.recordHold(id, maxHold) {
-			t.Fatalf("round %d: expected a hold maxHold after the streak began to be refused", i)
+			t.Fatalf("round %d: expected a hold at the streak limit to be refused", i)
 		}
 		st, _ := ps.get(testKey)
-		if !st.holdSince.IsZero() || !st.holdUntil.IsZero() {
+		if !st.holdLimit.IsZero() || !st.holdUntil.IsZero() {
 			t.Fatalf("round %d: expected the refused hold to clear the streak, got %+v", i, st)
 		}
 		if ps.held(id) {
@@ -815,8 +816,8 @@ func TestPollStateHoldPastMaxHoldIsRefusedAndClearsTheStreak(t *testing.T) {
 		t.Fatalf("expected the hold after a refused one to start a fresh streak")
 	}
 	st, _ = ps.get(testKey)
-	if !st.holdSince.Equal(now) {
-		t.Fatalf("expected a fresh streak from %v, got %v", now, st.holdSince)
+	if want := now.Add(maxHold); !st.holdLimit.Equal(want) {
+		t.Fatalf("expected a fresh streak with limit %v, got %v", want, st.holdLimit)
 	}
 }
 
@@ -828,13 +829,13 @@ func TestPollStateHoldClearedByPollCurrentAndSuccess(t *testing.T) {
 
 	ps.recordHold(id, time.Minute)
 	ps.recordPollCurrent(id)
-	if st, _ := ps.get(testKey); !st.holdSince.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
+	if st, _ := ps.get(testKey); !st.holdLimit.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
 		t.Fatalf("expected PollCurrent to clear the hold streak, got %+v", st)
 	}
 
 	ps.recordHold(id, time.Minute)
 	ps.recordSuccess(id, "etag-2", testManagedSecret())
-	if st, _ := ps.get(testKey); !st.holdSince.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
+	if st, _ := ps.get(testKey); !st.holdLimit.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
 		t.Fatalf("expected a v4 success to clear the hold streak, got %+v", st)
 	}
 }
@@ -849,7 +850,7 @@ func TestPollStateHoldDoesNotSurviveAnIdentityChange(t *testing.T) {
 		t.Fatalf("expected no hold in effect for another generation")
 	}
 	ps.recordFailure(testIdentity(testTokenRV, 2))
-	if st, _ := ps.get(testKey); !st.holdSince.IsZero() || !st.holdUntil.IsZero() {
+	if st, _ := ps.get(testKey); !st.holdLimit.IsZero() || !st.holdUntil.IsZero() {
 		t.Fatalf("expected the reset for a new identity to clear the hold streak, got %+v", st)
 	}
 }
@@ -862,5 +863,39 @@ func TestPollStateRecordHoldNoOpWhenNoState(t *testing.T) {
 	}
 	if _, ok := ps.get(testKey); ok {
 		t.Fatalf("expected no state to be created by recordHold on a missing entry")
+	}
+}
+
+// The streak limit is jittered, so streaks that began together do not all end in the same
+// minute and send every resource to v3 at once.
+func TestPollStateHoldLimitJitter(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+	ps.holdJitterFn = func() time.Duration { return -holdJitter }
+	start := now
+
+	ps.recordHold(id, maxHold)
+	st, _ := ps.get(testKey)
+	if want := start.Add(maxHold - holdJitter); !st.holdLimit.Equal(want) || !st.holdUntil.Equal(want) {
+		t.Fatalf("expected holdLimit and holdUntil at %v, got %v and %v", want, st.holdLimit, st.holdUntil)
+	}
+
+	now = start.Add(maxHold - holdJitter - time.Second)
+	if !ps.recordHold(id, time.Minute) {
+		t.Fatalf("expected a hold just before the jittered limit to be honored")
+	}
+	now = start.Add(maxHold - holdJitter)
+	if ps.recordHold(id, time.Minute) {
+		t.Fatalf("expected a hold at the jittered limit to be refused")
+	}
+}
+
+func TestPollStateHoldJitterWithinBounds(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		if j := defaultHoldJitter(); j < -holdJitter || j > holdJitter {
+			t.Fatalf("hold jitter %v out of bounds [%v, %v]", j, -holdJitter, holdJitter)
+		}
 	}
 }

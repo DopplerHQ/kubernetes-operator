@@ -19,8 +19,13 @@ const (
 	// stickyJitter is the maximum +/- jitter applied to stickyBaseDuration to avoid
 	// synchronized re-probes across many resources.
 	stickyJitter = 10 * time.Minute
-	// maxHold is the longest one streak of poll holds may keep serving the held secrets.
+	// maxHold is the base length of one streak of poll holds, the longest it may keep serving
+	// the held secrets before v3 refreshes them.
 	maxHold = 15 * time.Minute
+	// holdJitter is the maximum +/- jitter applied to maxHold. Every resource gets its first
+	// hold within one resync of an outage starting, so without it every streak would end in
+	// the same minute and send the fleet to v3 at once.
+	holdJitter = 5 * time.Minute
 )
 
 // pollState is the in-memory, per-resource state that drives poll-first reconciliation.
@@ -47,17 +52,17 @@ type pollState struct {
 	// and a Secret whose data is unchanged is not rewritten to carry a new ETag.
 	v3ETag string
 
-	// holdSince is when the current streak of poll holds began, and holdUntil is when its
+	// holdLimit is when the current streak of poll holds must end, and holdUntil is when its
 	// latest hold ends. Both are zero when no streak is active. A hold is the poll service
 	// asking the operator to keep the secrets it has rather than fall back to v3, so an
 	// outage of the poll service does not send every operator to the API at once.
-	holdSince time.Time
+	holdLimit time.Time
 	holdUntil time.Time
 }
 
 // clearHold ends any streak of poll holds.
 func (st *pollState) clearHold() {
-	st.holdSince = time.Time{}
+	st.holdLimit = time.Time{}
 	st.holdUntil = time.Time{}
 }
 
@@ -98,25 +103,38 @@ type pollStates struct {
 	sync.Mutex
 	m map[types.NamespacedName]*pollState
 
-	// nowFn and jitterFn are injectable for deterministic testing of sticky expiry.
-	nowFn    func() time.Time
-	jitterFn func() time.Duration
+	// nowFn, jitterFn and holdJitterFn are injectable for deterministic testing of sticky
+	// expiry and hold streak limits.
+	nowFn        func() time.Time
+	jitterFn     func() time.Duration
+	holdJitterFn func() time.Duration
 }
 
-// newPollStates builds a pollStates with the real clock and randomized sticky jitter.
+// newPollStates builds a pollStates with the real clock and randomized sticky and hold jitter.
 func newPollStates() *pollStates {
 	return &pollStates{
-		m:        map[types.NamespacedName]*pollState{},
-		nowFn:    time.Now,
-		jitterFn: defaultStickyJitter,
+		m:            map[types.NamespacedName]*pollState{},
+		nowFn:        time.Now,
+		jitterFn:     defaultStickyJitter,
+		holdJitterFn: defaultHoldJitter,
 	}
 }
 
 // defaultStickyJitter returns a random jitter in [-stickyJitter, +stickyJitter].
 func defaultStickyJitter() time.Duration {
-	// #nosec G404 -- the jitter only spreads v4 re-probes across resources, so it does not
-	// need to be unpredictable.
-	return time.Duration(rand.Int63n(int64(2*stickyJitter+1))) - stickyJitter
+	return uniformJitter(stickyJitter)
+}
+
+// defaultHoldJitter returns a random jitter in [-holdJitter, +holdJitter].
+func defaultHoldJitter() time.Duration {
+	return uniformJitter(holdJitter)
+}
+
+// uniformJitter returns a random duration in [-maxJitter, +maxJitter].
+func uniformJitter(maxJitter time.Duration) time.Duration {
+	// #nosec G404 -- the jitter only spreads v4 re-probes and v3 refreshes across resources,
+	// so it does not need to be unpredictable.
+	return time.Duration(rand.Int63n(int64(2*maxJitter+1))) - maxJitter
 }
 
 // get returns the state kept under a DopplerSecret's namespace and name, if present.
@@ -206,12 +224,13 @@ func (ps *pollStates) held(id pollIdentity) bool {
 }
 
 // recordHold records a poll hold with the server's delay and reports whether to honor it. A
-// hold starts a streak if none is active and lasts until now+delay, but never past
-// holdSince+maxHold. A hold that arrives once the streak has run for maxHold is refused: the
-// streak is cleared, so the next hold starts a fresh one, and the caller falls back to v3 for
-// this cycle. During a long outage the managed Secret is thus refreshed through v3 about once
-// per maxHold rather than on every resync. Holds never count towards sticky mode, the refused
-// one included. Like recordPollCurrent it creates no entry, and a missing one honors the hold.
+// hold starts a streak if none is active, whose limit is now+maxHold +/- holdJitter, and lasts
+// until now+delay, but never past that limit. A hold that arrives at or after the limit is
+// refused: the streak is cleared, so the next hold starts a fresh one, and the caller falls
+// back to v3 for this cycle. During a long outage the managed Secret is thus refreshed through
+// v3 every 10 to 20 minutes rather than on every resync, at times spread across resources.
+// Holds never count towards sticky mode, the refused one included. Like recordPollCurrent it
+// creates no entry, and a missing one honors the hold.
 func (ps *pollStates) recordHold(id pollIdentity, delay time.Duration) bool {
 	ps.Lock()
 	defer ps.Unlock()
@@ -220,17 +239,16 @@ func (ps *pollStates) recordHold(id pollIdentity, delay time.Duration) bool {
 		return true
 	}
 	now := ps.nowFn()
-	if st.holdSince.IsZero() {
-		st.holdSince = now
+	if st.holdLimit.IsZero() {
+		st.holdLimit = now.Add(maxHold + ps.holdJitterFn())
 	}
-	limit := st.holdSince.Add(maxHold)
-	if !now.Before(limit) {
+	if !now.Before(st.holdLimit) {
 		st.clearHold()
 		return false
 	}
 	st.holdUntil = now.Add(delay)
-	if st.holdUntil.After(limit) {
-		st.holdUntil = limit
+	if st.holdUntil.After(st.holdLimit) {
+		st.holdUntil = st.holdLimit
 	}
 	return true
 }

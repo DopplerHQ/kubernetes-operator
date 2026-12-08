@@ -630,13 +630,13 @@ func (r *DopplerSecretReconciler) reconcilePoll(ctx context.Context, log logr.Lo
 	if pollResult == api.PollHold {
 		// The poll service asked to keep the secrets as they are rather than fall back to
 		// v3, so its outage does not send every operator to the API at once. A hold is not
-		// a failure and never counts towards sticky mode. Once a streak of holds has run
-		// for maxHold, the next one is refused and v3 refreshes the secret for this cycle.
+		// a failure and never counts towards sticky mode. Once a streak of holds reaches its
+		// limit, the next one is refused and v3 refreshes the secret for this cycle.
 		if r.PollStates.recordHold(id, holdDelay) {
 			log.Info("[-] Poll service asked to hold, keeping the managed secret", "retryAfter", holdDelay.String())
 			return true, nil
 		}
-		log.Info("[-] Poll hold has lasted the maximum, falling back to v3 for this cycle", "maxHold", maxHold.String())
+		log.Info("[-] Poll hold streak reached its limit, falling back to v3 for this cycle")
 		return false, nil
 	}
 

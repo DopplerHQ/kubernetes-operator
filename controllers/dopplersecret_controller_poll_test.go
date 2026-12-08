@@ -860,6 +860,7 @@ var _ = Describe("Poll-first reconcile", func() {
 	// moves, and returns the managed secret as written.
 	adoptWithClock := func(now *time.Time) *corev1.Secret {
 		rec.PollStates.nowFn = fixedClock(now)
+		rec.PollStates.holdJitterFn = func() time.Duration { return 0 }
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
 		adopted := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, adopted)).To(Succeed())
@@ -913,11 +914,11 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
 		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(2)), "the reconcile after the hold ends must poll")
 		st, _ := rec.PollStates.get(pollKey(dsecret))
-		Expect(st.holdSince.IsZero()).To(BeTrue(), "a poll \"current\" must clear the hold streak")
+		Expect(st.holdLimit.IsZero()).To(BeTrue(), "a poll \"current\" must clear the hold streak")
 		Expect(st.holdUntil.IsZero()).To(BeTrue(), "a poll \"current\" must clear the hold streak")
 	})
 
-	It("falls back to v3 once a hold streak has lasted the maximum, without counting a failure", func() {
+	It("falls back to v3 once a hold streak reaches its limit, without counting a failure", func() {
 		now := time.Unix(1000, 0)
 		adopted := adoptWithClock(&now)
 
@@ -928,15 +929,15 @@ var _ = Describe("Poll-first reconcile", func() {
 		now = now.Add(maxHold)
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
 		Expect(atomic.LoadInt32(&stub.pollRequests)).To(Equal(int32(2)))
-		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)), "a hold past maxHold must fall back to v3")
+		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)), "a hold at the streak limit must fall back to v3")
 		managed := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: managedName, Namespace: ns}, managed)).To(Succeed())
 		Expect(managed.ResourceVersion).To(Equal(adopted.ResourceVersion), "an unchanged managed secret must not be rewritten")
 
 		st, _ := rec.PollStates.get(pollKey(dsecret))
-		Expect(st.failures).To(Equal(0), "the fallback at maxHold must not count as a failure")
-		Expect(st.holdSince.IsZero()).To(BeTrue(), "the fallback at maxHold must clear the hold streak")
-		Expect(st.holdUntil.IsZero()).To(BeTrue(), "the fallback at maxHold must clear the hold streak")
+		Expect(st.failures).To(Equal(0), "the fallback at the streak limit must not count as a failure")
+		Expect(st.holdLimit.IsZero()).To(BeTrue(), "the fallback at the streak limit must clear the hold streak")
+		Expect(st.holdUntil.IsZero()).To(BeTrue(), "the fallback at the streak limit must clear the hold streak")
 
 		// The next hold starts a fresh streak and keeps the secret again.
 		Expect(rec.UpdateSecret(ctx, dsecret)).To(Succeed())
@@ -944,7 +945,7 @@ var _ = Describe("Poll-first reconcile", func() {
 		Expect(atomic.LoadInt32(&stub.v3Downloads)).To(Equal(int32(1)), "the hold after the fallback must start a fresh streak")
 		Expect(atomic.LoadInt32(&stub.v3NotModified)).To(Equal(int32(0)))
 		st, _ = rec.PollStates.get(pollKey(dsecret))
-		Expect(st.holdSince).To(Equal(now))
+		Expect(st.holdLimit).To(Equal(now.Add(maxHold)))
 	})
 
 	It("recreates a managed secret deleted while a hold is in effect", func() {
