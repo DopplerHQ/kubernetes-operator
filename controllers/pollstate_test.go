@@ -899,3 +899,28 @@ func TestPollStateHoldJitterWithinBounds(t *testing.T) {
 		}
 	}
 }
+
+// A streak means holds in a row. A failure falls back to v3 anyway, so it ends the streak and
+// the next hold starts a fresh one with a full limit.
+func TestPollStateFailureClearsTheHoldStreak(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+
+	ps.recordHold(id, time.Minute)
+	now = now.Add(10 * time.Minute)
+	ps.recordFailure(id)
+	if st, _ := ps.get(testKey); !st.holdLimit.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
+		t.Fatalf("expected a failure to clear the hold streak, got %+v", st)
+	}
+
+	// Without the failure the streak would end 15 minutes after it began.
+	now = now.Add(10 * time.Minute)
+	if !ps.recordHold(id, time.Minute) {
+		t.Fatalf("expected the hold after a failure to start a fresh streak")
+	}
+	if st, _ := ps.get(testKey); !st.holdLimit.Equal(now.Add(maxHold)) {
+		t.Fatalf("expected a fresh streak with limit %v, got %v", now.Add(maxHold), st.holdLimit)
+	}
+}

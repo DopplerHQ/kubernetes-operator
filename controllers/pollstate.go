@@ -365,11 +365,14 @@ func (ps *pollStates) resetForIdentity(id pollIdentity) *pollState {
 // current identity rather than restarting silently against stale state forever (a stale
 // entry is otherwise never adopted-over, since adoption reads etag=="" as "never adopted"
 // only for freshly-reset state). When the failure count reaches the threshold, the resource
-// enters sticky (v3-only) mode. It returns whether the resource is now sticky.
+// enters sticky (v3-only) mode. A failure also ends any hold streak: a streak means holds in
+// a row, and every failure already falls back to v3. It returns whether the resource is now
+// sticky.
 func (ps *pollStates) recordFailure(id pollIdentity) bool {
 	ps.Lock()
 	defer ps.Unlock()
 	st := ps.resetForIdentity(id)
+	st.clearHold()
 	st.failures++
 	if st.failures >= stickyFailureThreshold {
 		st.stickyUntil = ps.stickyExpiry()
