@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/ioutil"
 	"net/http"
@@ -282,19 +281,18 @@ func PollSecretsChange(context APIContext, etag string) (PollResult, time.Durati
 
 // pollHoldDelay reports whether a poll response is a hold, and its delay clamped to
 // [pollHoldMinDelay, pollHoldMaxDelay]. A hold is a 503 or 429 whose Retry-After is a
-// non-negative integer number of seconds. An HTTP-date, a missing header or any other value
-// is not a hold, so the response stays an ordinary poll failure. A number too large to parse
-// is still a number of seconds, and is clamped like any other.
+// non-negative integer number of seconds. An HTTP-date, a missing header, a number too large
+// to parse or any other value is not a hold, so the response stays an ordinary poll failure.
 func pollHoldDelay(resp *http.Response) (time.Duration, bool) {
 	if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusTooManyRequests {
 		return 0, false
 	}
 	seconds, err := strconv.ParseUint(resp.Header.Get("Retry-After"), 10, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
+	if err != nil {
 		return 0, false
 	}
 	// Compare in seconds before converting, so a large value cannot overflow the Duration.
-	if err != nil || seconds > uint64(pollHoldMaxDelay/time.Second) {
+	if seconds > uint64(pollHoldMaxDelay/time.Second) {
 		return pollHoldMaxDelay, true
 	}
 	return max(time.Duration(seconds)*time.Second, pollHoldMinDelay), true

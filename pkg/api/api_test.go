@@ -129,7 +129,9 @@ func TestPollSecretsChangeHold(t *testing.T) {
 		{"ZeroClampedUp", http.StatusServiceUnavailable, "0", PollHold, time.Second},
 		{"AtMaximum", http.StatusServiceUnavailable, "900", PollHold, 15 * time.Minute},
 		{"AboveMaximumClampedDown", http.StatusServiceUnavailable, "901", PollHold, 15 * time.Minute},
-		{"HugeClampedDown", http.StatusTooManyRequests, "99999999999999999999999", PollHold, 15 * time.Minute},
+		{"MaxUint64ClampedDown", http.StatusTooManyRequests, "18446744073709551615", PollHold, 15 * time.Minute},
+		{"OverflowNotAHold", http.StatusTooManyRequests, "99999999999999999999999", PollUnavailable, 0},
+		{"OverflowWithJunkNotAHold", http.StatusTooManyRequests, "99999999999999999999999junk", PollUnavailable, 0},
 	}
 
 	for _, tc := range cases {
