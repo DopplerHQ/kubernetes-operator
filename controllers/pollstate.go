@@ -19,8 +19,8 @@ const (
 	// stickyJitter is the maximum +/- jitter applied to stickyBaseDuration to avoid
 	// synchronized re-probes across many resources.
 	stickyJitter = 10 * time.Minute
-	// maxHold is the base length of one streak of poll holds, the longest it may keep serving
-	// the held secrets before v3 refreshes them.
+	// maxHold is the base length of one streak of poll holds before v3 refreshes the held
+	// secrets. A streak's limit is maxHold +/- holdJitter, so it runs 10 to 20 minutes.
 	maxHold = 15 * time.Minute
 	// holdJitter is the maximum +/- jitter applied to maxHold. Every resource gets its first
 	// hold within one resync of an outage starting, so without it every streak would end in
@@ -115,19 +115,9 @@ func newPollStates() *pollStates {
 	return &pollStates{
 		m:            map[types.NamespacedName]*pollState{},
 		nowFn:        time.Now,
-		jitterFn:     defaultStickyJitter,
-		holdJitterFn: defaultHoldJitter,
+		jitterFn:     func() time.Duration { return uniformJitter(stickyJitter) },
+		holdJitterFn: func() time.Duration { return uniformJitter(holdJitter) },
 	}
-}
-
-// defaultStickyJitter returns a random jitter in [-stickyJitter, +stickyJitter].
-func defaultStickyJitter() time.Duration {
-	return uniformJitter(stickyJitter)
-}
-
-// defaultHoldJitter returns a random jitter in [-holdJitter, +holdJitter].
-func defaultHoldJitter() time.Duration {
-	return uniformJitter(holdJitter)
 }
 
 // uniformJitter returns a random duration in [-maxJitter, +maxJitter].

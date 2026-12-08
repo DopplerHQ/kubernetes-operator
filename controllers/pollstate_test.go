@@ -762,7 +762,7 @@ func TestPollStateHoldStartsStreakWithoutCountingFailures(t *testing.T) {
 	}
 }
 
-func TestPollStateHoldNeverRunsPastMaxHold(t *testing.T) {
+func TestPollStateHoldNeverRunsPastLimit(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ps := newTestPollStates(&now)
 	id := testIdentity(testTokenRV, 1)
@@ -894,7 +894,7 @@ func TestPollStateHoldLimitJitter(t *testing.T) {
 
 func TestPollStateHoldJitterWithinBounds(t *testing.T) {
 	for i := 0; i < 1000; i++ {
-		if j := defaultHoldJitter(); j < -holdJitter || j > holdJitter {
+		if j := uniformJitter(holdJitter); j < -holdJitter || j > holdJitter {
 			t.Fatalf("hold jitter %v out of bounds [%v, %v]", j, -holdJitter, holdJitter)
 		}
 	}
