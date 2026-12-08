@@ -15,10 +15,10 @@ const (
 	stickyFailureThreshold = 3
 	// stickyBaseDuration is the base window a resource stays in v3-only mode before
 	// the poll path is re-probed.
-	stickyBaseDuration = time.Hour
+	stickyBaseDuration = 15 * time.Minute
 	// stickyJitter is the maximum +/- jitter applied to stickyBaseDuration to avoid
 	// synchronized re-probes across many resources.
-	stickyJitter = 10 * time.Minute
+	stickyJitter = 5 * time.Minute
 	// maxHold is the base length of one streak of poll holds before v3 refreshes the held
 	// secrets. A streak's limit is maxHold +/- holdJitter, so it runs 10 to 20 minutes.
 	maxHold = 15 * time.Minute
