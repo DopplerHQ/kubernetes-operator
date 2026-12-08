@@ -721,3 +721,146 @@ func TestPollStateV4SuccessKeepsV3ETagOnlyWhenTheSecretDidNotMove(t *testing.T) 
 		t.Fatalf("expected the v3 ETag dropped once v4 rewrote the Secret, got %q", etag)
 	}
 }
+
+// --- Poll holds: the poll service asking the operator to keep what it has ---
+
+func TestPollStateHoldStartsStreakWithoutCountingFailures(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+	ps.recordFailure(id)
+	ps.recordFailure(id)
+	start := now
+
+	if !ps.recordHold(id, 30*time.Second) {
+		t.Fatalf("expected the first hold to be honored")
+	}
+	st, _ := ps.get(testKey)
+	if !st.holdSince.Equal(start) || !st.holdUntil.Equal(start.Add(30*time.Second)) {
+		t.Fatalf("expected holdSince=%v holdUntil=%v, got %v and %v", start, start.Add(30*time.Second), st.holdSince, st.holdUntil)
+	}
+	if st.failures != 2 || !st.stickyUntil.IsZero() {
+		t.Fatalf("expected a hold to leave failures=2 and no sticky window, got %d and %v", st.failures, st.stickyUntil)
+	}
+	if !ps.held(id) {
+		t.Fatalf("expected the hold to be in effect before holdUntil")
+	}
+
+	// A later hold in the same streak keeps holdSince and moves holdUntil.
+	now = now.Add(30 * time.Second)
+	if ps.held(id) {
+		t.Fatalf("expected the hold to end at holdUntil")
+	}
+	if !ps.recordHold(id, time.Minute) {
+		t.Fatalf("expected a hold within maxHold to be honored")
+	}
+	st, _ = ps.get(testKey)
+	if !st.holdSince.Equal(start) || !st.holdUntil.Equal(now.Add(time.Minute)) {
+		t.Fatalf("expected holdSince=%v holdUntil=%v, got %v and %v", start, now.Add(time.Minute), st.holdSince, st.holdUntil)
+	}
+}
+
+func TestPollStateHoldNeverRunsPastMaxHold(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+	start := now
+
+	ps.recordHold(id, time.Minute)
+	now = now.Add(10 * time.Minute)
+	if !ps.recordHold(id, 15*time.Minute) {
+		t.Fatalf("expected a hold within maxHold to be honored")
+	}
+	st, _ := ps.get(testKey)
+	if want := start.Add(maxHold); !st.holdUntil.Equal(want) {
+		t.Fatalf("expected holdUntil capped at holdSince+maxHold=%v, got %v", want, st.holdUntil)
+	}
+}
+
+func TestPollStateHoldPastMaxHoldIsRefusedAndClearsTheStreak(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+
+	// Three refused holds in a row would be three failures if they counted.
+	for i := 0; i < stickyFailureThreshold; i++ {
+		if !ps.recordHold(id, maxHold) {
+			t.Fatalf("round %d: expected the hold that starts a streak to be honored", i)
+		}
+		now = now.Add(maxHold)
+		if ps.recordHold(id, maxHold) {
+			t.Fatalf("round %d: expected a hold maxHold after the streak began to be refused", i)
+		}
+		st, _ := ps.get(testKey)
+		if !st.holdSince.IsZero() || !st.holdUntil.IsZero() {
+			t.Fatalf("round %d: expected the refused hold to clear the streak, got %+v", i, st)
+		}
+		if ps.held(id) {
+			t.Fatalf("round %d: expected no hold in effect after a refused one", i)
+		}
+	}
+	st, _ := ps.get(testKey)
+	if st.failures != 0 || !st.stickyUntil.IsZero() {
+		t.Fatalf("expected refused holds not to count as failures, got failures=%d stickyUntil=%v", st.failures, st.stickyUntil)
+	}
+	if _, ok := ps.shouldPoll(id); !ok {
+		t.Fatalf("expected shouldPoll=true after refused holds")
+	}
+
+	// The next hold starts a fresh streak.
+	if !ps.recordHold(id, time.Minute) {
+		t.Fatalf("expected the hold after a refused one to start a fresh streak")
+	}
+	st, _ = ps.get(testKey)
+	if !st.holdSince.Equal(now) {
+		t.Fatalf("expected a fresh streak from %v, got %v", now, st.holdSince)
+	}
+}
+
+func TestPollStateHoldClearedByPollCurrentAndSuccess(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	id := testIdentity(testTokenRV, 1)
+	ps.recordSuccess(id, testEtag, testManagedSecret())
+
+	ps.recordHold(id, time.Minute)
+	ps.recordPollCurrent(id)
+	if st, _ := ps.get(testKey); !st.holdSince.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
+		t.Fatalf("expected PollCurrent to clear the hold streak, got %+v", st)
+	}
+
+	ps.recordHold(id, time.Minute)
+	ps.recordSuccess(id, "etag-2", testManagedSecret())
+	if st, _ := ps.get(testKey); !st.holdSince.IsZero() || !st.holdUntil.IsZero() || ps.held(id) {
+		t.Fatalf("expected a v4 success to clear the hold streak, got %+v", st)
+	}
+}
+
+func TestPollStateHoldDoesNotSurviveAnIdentityChange(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	ps.recordSuccess(testIdentity(testTokenRV, 1), testEtag, testManagedSecret())
+	ps.recordHold(testIdentity(testTokenRV, 1), time.Minute)
+
+	if ps.held(testIdentity(testTokenRV, 2)) {
+		t.Fatalf("expected no hold in effect for another generation")
+	}
+	ps.recordFailure(testIdentity(testTokenRV, 2))
+	if st, _ := ps.get(testKey); !st.holdSince.IsZero() || !st.holdUntil.IsZero() {
+		t.Fatalf("expected the reset for a new identity to clear the hold streak, got %+v", st)
+	}
+}
+
+func TestPollStateRecordHoldNoOpWhenNoState(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ps := newTestPollStates(&now)
+	if !ps.recordHold(testIdentity(testTokenRV, 1), time.Minute) {
+		t.Fatalf("expected a hold with no state to be honored")
+	}
+	if _, ok := ps.get(testKey); ok {
+		t.Fatalf("expected no state to be created by recordHold on a missing entry")
+	}
+}

@@ -19,6 +19,8 @@ const (
 	// stickyJitter is the maximum +/- jitter applied to stickyBaseDuration to avoid
 	// synchronized re-probes across many resources.
 	stickyJitter = 10 * time.Minute
+	// maxHold is the longest one streak of poll holds may keep serving the held secrets.
+	maxHold = 15 * time.Minute
 )
 
 // pollState is the in-memory, per-resource state that drives poll-first reconciliation.
@@ -44,6 +46,19 @@ type pollState struct {
 	// Secret last written through v4 carries a local version the server would never match,
 	// and a Secret whose data is unchanged is not rewritten to carry a new ETag.
 	v3ETag string
+
+	// holdSince is when the current streak of poll holds began, and holdUntil is when its
+	// latest hold ends. Both are zero when no streak is active. A hold is the poll service
+	// asking the operator to keep the secrets it has rather than fall back to v3, so an
+	// outage of the poll service does not send every operator to the API at once.
+	holdSince time.Time
+	holdUntil time.Time
+}
+
+// clearHold ends any streak of poll holds.
+func (st *pollState) clearHold() {
+	st.holdSince = time.Time{}
+	st.holdUntil = time.Time{}
 }
 
 // holds reports whether managedSecret is the object, at the resourceVersion, recorded in the
@@ -180,6 +195,46 @@ func (ps *pollStates) shouldAttemptAdoption(id pollIdentity) bool {
 	return true
 }
 
+// held reports whether a poll hold is in effect for this identity, so the poll request is
+// skipped and the managed Secret kept as it is. The caller still checks shouldPoll and
+// managedSecretVerified first: a hold never covers a missing or edited managed Secret.
+func (ps *pollStates) held(id pollIdentity) bool {
+	ps.Lock()
+	defer ps.Unlock()
+	st, exists := ps.current(id)
+	return exists && st.matches(id) && ps.nowFn().Before(st.holdUntil)
+}
+
+// recordHold records a poll hold with the server's delay and reports whether to honor it. A
+// hold starts a streak if none is active and lasts until now+delay, but never past
+// holdSince+maxHold. A hold that arrives once the streak has run for maxHold is refused: the
+// streak is cleared, so the next hold starts a fresh one, and the caller falls back to v3 for
+// this cycle. During a long outage the managed Secret is thus refreshed through v3 about once
+// per maxHold rather than on every resync. Holds never count towards sticky mode, the refused
+// one included. Like recordPollCurrent it creates no entry, and a missing one honors the hold.
+func (ps *pollStates) recordHold(id pollIdentity, delay time.Duration) bool {
+	ps.Lock()
+	defer ps.Unlock()
+	st, ok := ps.current(id)
+	if !ok {
+		return true
+	}
+	now := ps.nowFn()
+	if st.holdSince.IsZero() {
+		st.holdSince = now
+	}
+	limit := st.holdSince.Add(maxHold)
+	if !now.Before(limit) {
+		st.clearHold()
+		return false
+	}
+	st.holdUntil = now.Add(delay)
+	if st.holdUntil.After(limit) {
+		st.holdUntil = limit
+	}
+	return true
+}
+
 // managedSecretVerified reports whether managedSecret is still the object, at the
 // resourceVersion, that the operator last wrote or last compared with a download. It is false
 // for a missing Secret and for one the operator has not recorded under this identity.
@@ -215,8 +270,9 @@ func (ps *pollStates) v3ETag(id pollIdentity, managedSecret *corev1.Secret) stri
 }
 
 // recordSuccess records a successful v4 adoption or changed-download: the new etag and the
-// managed Secret as written or verified. It clears failures and marks the resource
-// non-sticky. A remembered v3 ETag is kept only if the managed Secret has not moved since.
+// managed Secret as written or verified. It clears failures and any hold streak, and marks
+// the resource non-sticky. A remembered v3 ETag is kept only if the managed Secret has not
+// moved since.
 func (ps *pollStates) recordSuccess(id pollIdentity, etag string, managedSecret *corev1.Secret) {
 	ps.Lock()
 	defer ps.Unlock()
@@ -227,6 +283,7 @@ func (ps *pollStates) recordSuccess(id pollIdentity, etag string, managedSecret 
 	st.etag = etag
 	st.failures = 0
 	st.stickyUntil = time.Time{}
+	st.clearHold()
 	st.secretUID = managedSecret.UID
 	st.secretRV = managedSecret.ResourceVersion
 }
@@ -249,11 +306,11 @@ func (ps *pollStates) recordV3Download(id pollIdentity, v3ETag string, managedSe
 	st.secretRV = managedSecret.ResourceVersion
 }
 
-// recordPollCurrent clears the consecutive-failure count (and any sticky window) after a
-// PollCurrent response, preserving the existing etag/identity/generation. Without this, a
-// "current" response between two failures would let the failure count keep climbing across
-// otherwise-healthy poll cycles, so "3 consecutive failures" would not actually require
-// consecutiveness. Creates no new entry: PollCurrent is only ever observed for a resource
+// recordPollCurrent clears the consecutive-failure count (and any sticky window and hold
+// streak) after a PollCurrent response, preserving the existing etag/identity/generation.
+// Without this, a "current" response between two failures would let the failure count keep
+// climbing across otherwise-healthy poll cycles, so "3 consecutive failures" would not
+// actually require consecutiveness. Creates no new entry: PollCurrent is only ever observed for a resource
 // that already has state (shouldPoll requires it), so a missing entry here is a no-op.
 func (ps *pollStates) recordPollCurrent(id pollIdentity) {
 	ps.Lock()
@@ -264,11 +321,12 @@ func (ps *pollStates) recordPollCurrent(id pollIdentity) {
 	}
 	st.failures = 0
 	st.stickyUntil = time.Time{}
+	st.clearHold()
 }
 
 // resetForIdentity resets an existing entry to the given identity/generation with a clean
-// slate (empty etag, zero failures, non-sticky) when the stored identity/generation is
-// stale. Callers must hold the lock. Returns the (possibly newly reset) state.
+// slate (empty etag, zero failures, non-sticky, no hold) when the stored identity/generation
+// is stale. Callers must hold the lock. Returns the (possibly newly reset) state.
 func (ps *pollStates) resetForIdentity(id pollIdentity) *pollState {
 	st, ok := ps.current(id)
 	if !ok || !st.matches(id) {
