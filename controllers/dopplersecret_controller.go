@@ -56,6 +56,12 @@ type DopplerSecretReconciler struct {
 	// deploymentCacheState records how long the Deployment cache has gone unsynced, so a
 	// cache that never syncs is logged once.
 	deploymentCacheState deploymentCacheState
+
+	// PollStates holds in-memory poll-first reconcile state keyed by DopplerSecret
+	// namespace and name.
+	// SetupWithManager creates it. UpdateSecret creates it lazily for callers that skip
+	// SetupWithManager, which is only safe from a single goroutine.
+	PollStates *pollStates
 }
 
 const (
@@ -90,6 +96,9 @@ func (r *DopplerSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		if errors.IsNotFound(err) {
 			log.Info("[-] dopplersecret not found, nothing to do")
+			// The operator sets no finalizer, so this is how it sees a delete. Drop the poll
+			// state kept under the name. evict is a no-op on a nil receiver.
+			r.PollStates.evict(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Unable to fetch dopplersecret")
@@ -134,6 +143,8 @@ func (r *DopplerSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if dopplerSecret.GetDeletionTimestamp() != nil {
 		log.Info("dopplersecret has been deleted, nothing to do")
+		// Something else's finalizer is holding the object. Drop its poll state now.
+		r.PollStates.evict(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 
@@ -165,6 +176,11 @@ func (r *DopplerSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *DopplerSecretReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconciles int) error {
+	// Reconciles run concurrently when maxConcurrentReconciles is above 1. Creating the poll
+	// state here keeps UpdateSecret's lazy init from racing between them.
+	if r.PollStates == nil {
+		r.PollStates = newPollStates()
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}).
 		For(&secretsv1alpha1.DopplerSecret{}).
